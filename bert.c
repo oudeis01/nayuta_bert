@@ -127,16 +127,21 @@ typedef struct {
 //   HWM: 3000 messages (~50 seconds of buffer at design pace)
 //
 // OSC events (UDP localhost:57120):
-//   /bert/embed   <pos:int> <token_id:int> <op_count:int>
-//   /bert/qkv     <layer:int> <pos:int> <op_count:int>
-//   /bert/att     <layer:int> <head:int> <q_pos:int> <k_pos:int> <score:float>     pre-softmax (debug)
-//   /bert/att_w   <layer:int> <head:int> <q_pos:int> <k_pos:int> <weight:float>    post-softmax (trigger)
-//   /bert/head    <layer:int> <head:int> <op_count:int>
-//   /bert/outproj <layer:int> <pos:int> <op_count:int>
-//   /bert/ffn     <layer:int> <pos:int> <op_count:int>
-//   /bert/layer   <layer:int> <op_count:int>
-//   /bert/done    <op_count:int>
-//   /bert/clock   <op_count:int> <elapsed:float> <progress:float>
+//   op_count is sent as OSC int64 ('h') because a single N=32 sequence already
+//   exceeds INT32_MAX (~2.74B ops) and the corpus pass is ~5e15 ops.
+//   /bert/embed          <pos:int32> <token_id:int32> <op_count:int64>
+//   /bert/qkv            <layer:int32> <pos:int32> <op_count:int64>
+//   /bert/att            <layer:int32> <head:int32> <q_pos:int32> <k_pos:int32> <score:float>   pre-softmax (debug)
+//   /bert/att_w          <layer:int32> <head:int32> <q_pos:int32> <k_pos:int32> <weight:float>  post-softmax (trigger)
+//   /bert/token_att      <layer:int32> <q_pos:int32> <op_count:int64>                           Axis 1 (~12 min, N=512)
+//   /bert/outproj        <layer:int32> <pos:int32> <op_count:int64>
+//   /bert/ffn            <layer:int32> <pos:int32> <op_count:int64>
+//   /bert/token_layer    <layer:int32> <q_pos:int32> <op_count:int64>                           Axis 2 (~2 hr, N=512)
+//   /bert/layer          <layer:int32> <op_count:int64>                                         Axis 3 (~43 days, N=512)
+//   /bert/sequence_start <seq_idx:int32> <source_id:int32> <n_tokens:int32> <op_count:int64>
+//   /bert/sequence_end   <seq_idx:int32> <op_count:int64>                                       Axis 4 (~1.4 yr, N=512)
+//   /bert/done           <op_count:int64>                                                       Axis 5 (corpus complete)
+//   /bert/clock          <op_count:int64> <elapsed:float> <progress:float>
 
 #ifdef INSTALLATION_MODE
 
@@ -144,6 +149,11 @@ typedef struct {
 #include <lo/lo.h>
 #include <stdint.h>
 #include <assert.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 
 #define ZMQ_HWM 3000
 #define ZMQ_DEFAULT_PORT 5555
@@ -151,6 +161,32 @@ typedef struct {
 #define BATCH_SIZE 128
 #define PROTOCOL_VERSION 2
 #define CLOCK_INTERVAL 1092  // emit clock ~every 1092 ops (= 1 per second at design pace)
+
+// corpus.bin layout (little-endian, mmap-friendly). Written by tokenize_corpus.py.
+#define CORPUS_MAGIC    0x4E534252u  // "NSBR"
+#define CORPUS_VERSION  1
+#define CORPUS_NAME_LEN 56
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_sources;
+    uint32_t n_seqs;
+    uint64_t total_tokens;
+    uint64_t reserved;
+} CorpusHeader;  // 32 bytes
+
+typedef struct __attribute__((packed)) {
+    uint32_t source_id;
+    uint32_t _pad;
+    char     name[CORPUS_NAME_LEN];
+} CorpusSource;  // 64 bytes
+
+typedef struct __attribute__((packed)) {
+    uint32_t source_id;
+    uint32_t seq_len;
+    uint64_t byte_offset;
+} CorpusSeq;     // 16 bytes
 
 #define POS_NA  ((uint16_t)0xFFFF)
 #define LH_NA   ((uint8_t)0xFF)
@@ -222,55 +258,58 @@ typedef struct {
 
 static HookCtx g_hook;
 
-void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
-               int zmq_port) {
+// Pure: total emit-record count for a single forward pass at a given sequence
+// length. Mirrors what `forward()` actually emits via hook_emit (FMA + non-FMA),
+// which is what `op_total` is checked against in hook_cleanup.
+//
+// Per-LayerNorm op count: 5*D element-wise records + 1 RSQRT reduction.
+// Embedding block (per token): pos_add(D) + tt_add(D) + LN(5*D + 1).
+unsigned long long ops_for_sequence(int n_tokens, int dim, int hidden_dim,
+                                     int n_layers, int n_heads) {
     int head_size = dim / n_heads;
-    unsigned long long N = n_tokens;
-    unsigned long long D = dim;
+    unsigned long long N  = n_tokens;
+    unsigned long long D  = dim;
     unsigned long long HD = hidden_dim;
-    unsigned long long L = n_layers;
-    unsigned long long H = n_heads;
+    unsigned long long L  = n_layers;
+    unsigned long long H  = n_heads;
     unsigned long long dh = head_size;
 
-    // Per-LayerNorm op count: 5*D element-wise records + 1 RSQRT reduction.
-    // (Mean accumulator, Var accumulator, Norm, Gamma, Beta — all per element;
-    //  plus one inv_std record per LN call.)
     unsigned long long ln_per = 5 * D + 1;
+    unsigned long long emb    = N * (2 * D + ln_per);
 
-    // Embedding block (per token): pos_add(D) + tt_add(D) + LN(5*D + 1)
-    unsigned long long emb = N * (2 * D + ln_per);
-
-    unsigned long long qkv_mm    = 3 * N * D * D;     // Q, K, V matmuls
-    unsigned long long qkv_bias  = 3 * N * D;         // Q, K, V biases
-    unsigned long long att_score = H * N * N * dh;    // QK^T inner products
-    unsigned long long att_scale = H * N * N;         // / sqrt(d_head) per cell
-    unsigned long long att_sm    = H * N * 3 * N;     // softmax: exp + sum + div
-    unsigned long long att_wsum  = H * N * N * dh;    // AV weighted sum
+    unsigned long long qkv_mm    = 3 * N * D * D;
+    unsigned long long qkv_bias  = 3 * N * D;
+    unsigned long long att_score = H * N * N * dh;
+    unsigned long long att_scale = H * N * N;
+    unsigned long long att_sm    = H * N * 3 * N;
+    unsigned long long att_wsum  = H * N * N * dh;
     unsigned long long out_mm    = N * D * D;
     unsigned long long out_bias  = N * D;
-    unsigned long long res1      = N * D;             // attention residual
+    unsigned long long res1      = N * D;
     unsigned long long ln1       = N * ln_per;
     unsigned long long ffn_up    = N * D * HD;
     unsigned long long ffn_ubias = N * HD;
-    unsigned long long ffn_gelu  = N * HD;            // GELU per element
+    unsigned long long ffn_gelu  = N * HD;
     unsigned long long ffn_down  = N * HD * D;
     unsigned long long ffn_dbias = N * D;
-    unsigned long long res2      = N * D;             // FFN residual
+    unsigned long long res2      = N * D;
     unsigned long long ln2       = N * ln_per;
 
     unsigned long long per_layer = qkv_mm + qkv_bias + att_score + att_scale
         + att_sm + att_wsum + out_mm + out_bias + res1 + ln1
         + ffn_up + ffn_ubias + ffn_gelu + ffn_down + ffn_dbias + res2 + ln2;
 
-    g_hook.op_total = emb + L * per_layer;
+    return emb + L * per_layer;
+}
+
+// Set up sockets, OSC target, clock, message buffer. Caller fills op_total.
+static void hook_init_common(int zmq_port) {
     g_hook.op_count = 0;
-    g_hook.n_tokens = n_tokens;
     g_hook.next_clock = CLOCK_INTERVAL;
     g_hook.batch_idx = 0;
     memset(&g_hook.msg, 0, sizeof(OpMsg));
     g_hook.msg.version = PROTOCOL_VERSION;
 
-    // ZeroMQ PUSH socket
     g_hook.zmq_ctx = zmq_ctx_new();
     if (!g_hook.zmq_ctx) {
         fprintf(stderr, "[hook] zmq_ctx_new failed\n"); exit(EXIT_FAILURE);
@@ -289,7 +328,6 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
         exit(EXIT_FAILURE);
     }
 
-    // OSC target (UDP, non-blocking send)
     g_hook.osc_addr = lo_address_new("localhost", OSC_DEFAULT_PORT);
 
     clock_gettime(CLOCK_MONOTONIC, &g_hook.start_time);
@@ -299,6 +337,30 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
     fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
             endpoint, hwm, PROTOCOL_VERSION);
     fprintf(stderr, "[hook] OSC target: localhost:%s\n", OSC_DEFAULT_PORT);
+}
+
+// Single-sequence dev/test mode (legacy single-token-file invocation).
+void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
+               int zmq_port) {
+    g_hook.op_total = ops_for_sequence(n_tokens, dim, hidden_dim,
+                                       n_layers, n_heads);
+    g_hook.n_tokens = n_tokens;
+    hook_init_common(zmq_port);
+}
+
+// Multi-sequence corpus mode: total op_total is the sum across all sequences.
+void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
+                      int dim, int hidden_dim, int n_layers, int n_heads,
+                      int zmq_port) {
+    unsigned long long total = 0;
+    for (int i = 0; i < n_seqs; i++) {
+        total += ops_for_sequence((int)seq_lens[i], dim, hidden_dim,
+                                  n_layers, n_heads);
+    }
+    g_hook.op_total = total;
+    g_hook.n_tokens = 0; // not meaningful in corpus mode
+    hook_init_common(zmq_port);
+    fprintf(stderr, "[hook] corpus mode: %d sequences\n", n_seqs);
 }
 
 // Flush current OpMsg batch over ZeroMQ PUSH (blocks if HWM reached).
@@ -334,8 +396,8 @@ static inline void hook_check_clock(void) {
     double elapsed = (now.tv_sec - g_hook.start_time.tv_sec)
         + (now.tv_nsec - g_hook.start_time.tv_nsec) / 1e9;
     double progress = (double)g_hook.op_count / (double)g_hook.op_total * 100.0;
-    lo_send(g_hook.osc_addr, "/bert/clock", "iff",
-            (int32_t)g_hook.op_count, (float)elapsed, (float)progress);
+    lo_send(g_hook.osc_addr, "/bert/clock", "hff",
+            (int64_t)g_hook.op_count, (float)elapsed, (float)progress);
     g_hook.next_clock += CLOCK_INTERVAL;
 }
 
@@ -365,12 +427,12 @@ static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
 
 // OSC event senders
 static void osc_embed(int pos, int token_id) {
-    lo_send(g_hook.osc_addr, "/bert/embed", "iii",
-            pos, token_id, (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/embed", "iih",
+            pos, token_id, (int64_t)g_hook.op_count);
 }
 static void osc_qkv(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/qkv", "iii",
-            layer, pos, (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/qkv", "iih",
+            layer, pos, (int64_t)g_hook.op_count);
 }
 static void osc_att(int layer, int head, int q_pos, int k_pos, float score) {
     lo_send(g_hook.osc_addr, "/bert/att", "iiiif",
@@ -380,24 +442,41 @@ static void osc_att_w(int layer, int head, int q_pos, int k_pos, float weight) {
     lo_send(g_hook.osc_addr, "/bert/att_w", "iiiif",
             layer, head, q_pos, k_pos, weight);
 }
-static void osc_head(int layer, int head) {
-    lo_send(g_hook.osc_addr, "/bert/head", "iii",
-            layer, head, (int32_t)g_hook.op_count);
+// Axis 1: 1 token completes attention across all 12 heads (~12 min at N=512).
+static void osc_token_att(int layer, int q_pos) {
+    lo_send(g_hook.osc_addr, "/bert/token_att", "iih",
+            layer, q_pos, (int64_t)g_hook.op_count);
 }
 static void osc_outproj(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/outproj", "iii",
-            layer, pos, (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/outproj", "iih",
+            layer, pos, (int64_t)g_hook.op_count);
 }
 static void osc_ffn(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/ffn", "iii",
-            layer, pos, (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/ffn", "iih",
+            layer, pos, (int64_t)g_hook.op_count);
 }
+// Axis 2: 1 token completes a full transformer layer (~2 hr at N=512).
+static void osc_token_layer(int layer, int q_pos) {
+    lo_send(g_hook.osc_addr, "/bert/token_layer", "iih",
+            layer, q_pos, (int64_t)g_hook.op_count);
+}
+// Axis 3: full layer for all tokens (~43 days at N=512).
 static void osc_layer(int layer) {
-    lo_send(g_hook.osc_addr, "/bert/layer", "ii",
-            layer, (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/layer", "ih",
+            layer, (int64_t)g_hook.op_count);
 }
+static void osc_sequence_start(int seq_idx, int source_id, int n_tokens) {
+    lo_send(g_hook.osc_addr, "/bert/sequence_start", "iiih",
+            seq_idx, source_id, n_tokens, (int64_t)g_hook.op_count);
+}
+// Axis 4: one full sequence done (~1.4 yr at N=512).
+static void osc_sequence_end(int seq_idx) {
+    lo_send(g_hook.osc_addr, "/bert/sequence_end", "ih",
+            seq_idx, (int64_t)g_hook.op_count);
+}
+// Axis 5: corpus pass complete.
 static void osc_done(void) {
-    lo_send(g_hook.osc_addr, "/bert/done", "i", (int32_t)g_hook.op_count);
+    lo_send(g_hook.osc_addr, "/bert/done", "h", (int64_t)g_hook.op_count);
 }
 
 #endif // INSTALLATION_MODE
@@ -710,7 +789,12 @@ static inline void softmax_emit(float* x, int size,
 // ----------------------------------------------------------------------------
 // Forward pass with hooks
 // Processes entire sequence at once (bidirectional, not autoregressive).
-// Returns hidden states: (n_tokens, dim)
+// Returns hidden states: (n_tokens, dim).
+//
+// forward() is sequence-scoped: it does not emit /bert/sequence_start,
+// /bert/sequence_end, or /bert/done. The caller (main()) brackets the
+// forward pass with sequence boundary events and fires /bert/done once
+// at the end of the entire run.
 
 float* forward(Model* model, int* tokens, int n_tokens) {
     Config* p = &model->config;
@@ -816,10 +900,20 @@ float* forward(Model* model, int* tokens, int n_tokens) {
         }
 
         // ------------------------------------------------------------
-        // 2b. MULTI-HEAD ATTENTION (bidirectional, full N×N)
+        // 2b–2d. PER-TOKEN: attention (q-pos-first) + outproj + FFN
+        //
+        // K and V projections for *all* positions must complete in 2a above
+        // before any q_pos can begin attention (every q_pos reads K[k_pos] and
+        // V[k_pos] for all k_pos). Within this q_pos loop, attention/outproj/
+        // FFN for one token are independent of every other token, so folding
+        // 2c (outproj + LN) and 2d (FFN) into the q_pos loop keeps row outputs
+        // bit-identical while making "1 token finishes a full layer" a single
+        // observable moment (Axis 2).
         // ------------------------------------------------------------
-        for (int h = 0; h < p->n_heads; h++) {
-            for (int q_pos = 0; q_pos < n_tokens; q_pos++) {
+        for (int q_pos = 0; q_pos < n_tokens; q_pos++) {
+
+            // ---- 2b. attention for q_pos across all 12 heads ----
+            for (int h = 0; h < p->n_heads; h++) {
                 float* q = s->q + q_pos * dim + h * head_size;
                 float* att_row = s->att + h * n_tokens * n_tokens
                                  + q_pos * n_tokens;
@@ -877,115 +971,109 @@ float* forward(Model* model, int* tokens, int n_tokens) {
                 }
             }
 #ifdef INSTALLATION_MODE
-            osc_head(l, h);
+            // Axis 1: this token has finished attention in all 12 heads.
+            osc_token_att(l, q_pos);
 #endif
-        }
 
-        // ------------------------------------------------------------
-        // 2c. OUTPUT PROJECTION + RESIDUAL + POST-NORM
-        // ------------------------------------------------------------
-        for (int pos = 0; pos < n_tokens; pos++) {
-            float* attn_out = s->xb + pos * dim;
-            float* proj = s->xb2 + pos * dim;
-            float* bo = w->bo + l * dim;
-            float* x = s->x + pos * dim;
+            // ---- 2c. output projection + bias + residual + LN ----
+            {
+                float* attn_out = s->xb + q_pos * dim;
+                float* proj = s->xb2 + q_pos * dim;
+                float* bo = w->bo + l * dim;
+                float* x = s->x + q_pos * dim;
 #ifdef INSTALLATION_MODE
-            matmul_emit(proj, attn_out, w->wo + l * dim * dim, dim, dim,
-                        OP_MUL_OUT_PROJ, (uint8_t)l, (uint16_t)pos);
-            for (int i = 0; i < dim; i++) {
-                float prev = proj[i]; float out = prev + bo[i];
-                EMIT(OP_ADD_BIAS_OUT, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     prev, bo[i], out);
-                proj[i] = out;
-            }
-            for (int i = 0; i < dim; i++) {
-                float prev = proj[i]; float out = prev + x[i];
-                EMIT(OP_ADD_RESIDUAL_ATTN, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     prev, x[i], out);
-                proj[i] = out;
-            }
-            layernorm_emit(x, proj, w->attn_ln_w + l * dim,
-                           w->attn_ln_b + l * dim, dim,
-                           (uint8_t)l, (uint16_t)pos);
-            osc_outproj(l, pos);
+                matmul_emit(proj, attn_out, w->wo + l * dim * dim, dim, dim,
+                            OP_MUL_OUT_PROJ, (uint8_t)l, (uint16_t)q_pos);
+                for (int i = 0; i < dim; i++) {
+                    float prev = proj[i]; float out = prev + bo[i];
+                    EMIT(OP_ADD_BIAS_OUT, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         prev, bo[i], out);
+                    proj[i] = out;
+                }
+                for (int i = 0; i < dim; i++) {
+                    float prev = proj[i]; float out = prev + x[i];
+                    EMIT(OP_ADD_RESIDUAL_ATTN, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         prev, x[i], out);
+                    proj[i] = out;
+                }
+                layernorm_emit(x, proj, w->attn_ln_w + l * dim,
+                               w->attn_ln_b + l * dim, dim,
+                               (uint8_t)l, (uint16_t)q_pos);
+                osc_outproj(l, q_pos);
 #else
-            matmul(proj, attn_out, w->wo + l * dim * dim, dim, dim);
-            for (int i = 0; i < dim; i++) { proj[i] += bo[i]; }
-            for (int i = 0; i < dim; i++) { proj[i] += x[i]; }
-            layernorm(x, proj, w->attn_ln_w + l * dim,
-                      w->attn_ln_b + l * dim, dim);
+                matmul(proj, attn_out, w->wo + l * dim * dim, dim, dim);
+                for (int i = 0; i < dim; i++) { proj[i] += bo[i]; }
+                for (int i = 0; i < dim; i++) { proj[i] += x[i]; }
+                layernorm(x, proj, w->attn_ln_w + l * dim,
+                          w->attn_ln_b + l * dim, dim);
 #endif
-        }
+            }
 
-        // ------------------------------------------------------------
-        // 2d. FFN: up projection -> GELU -> down projection
-        //     + RESIDUAL + POST-NORM
-        // ------------------------------------------------------------
-        for (int pos = 0; pos < n_tokens; pos++) {
-            float* x = s->x + pos * dim;
-            float* hb = s->hb + pos * hidden_dim;
-            float* bup_ptr = w->bup + l * hidden_dim;
-            float* proj = s->xb2 + pos * dim;
-            float* bdown_ptr = w->bdown + l * dim;
+            // ---- 2d. FFN up + GELU + down + bias + residual + LN ----
+            {
+                float* x = s->x + q_pos * dim;
+                float* hb = s->hb + q_pos * hidden_dim;
+                float* bup_ptr = w->bup + l * hidden_dim;
+                float* proj = s->xb2 + q_pos * dim;
+                float* bdown_ptr = w->bdown + l * dim;
 
 #ifdef INSTALLATION_MODE
-            // up projection
-            matmul_emit(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim,
-                        OP_MUL_FFN_UP, (uint8_t)l, (uint16_t)pos);
-            // bias + GELU (split into two records per element)
-            for (int i = 0; i < hidden_dim; i++) {
-                float prev = hb[i];
-                float biased = prev + bup_ptr[i];
-                EMIT(OP_ADD_BIAS_FFN_UP, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     prev, bup_ptr[i], biased);
-                float g = gelu_scalar(biased);
-                EMIT(OP_GELU, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     biased, 0.0f, g);
-                hb[i] = g;
-            }
-            // down projection
-            matmul_emit(proj, hb, w->wdown + l * dim * hidden_dim, hidden_dim, dim,
-                        OP_MUL_FFN_DOWN, (uint8_t)l, (uint16_t)pos);
-            // bias
-            for (int i = 0; i < dim; i++) {
-                float prev = proj[i]; float out = prev + bdown_ptr[i];
-                EMIT(OP_ADD_BIAS_FFN_DOWN, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     prev, bdown_ptr[i], out);
-                proj[i] = out;
-            }
-            // residual
-            for (int i = 0; i < dim; i++) {
-                float prev = proj[i]; float out = prev + x[i];
-                EMIT(OP_ADD_RESIDUAL_FFN, l, LH_NA, (uint16_t)pos, (uint16_t)i,
-                     prev, x[i], out);
-                proj[i] = out;
-            }
-            // FFN LayerNorm
-            layernorm_emit(x, proj, w->ffn_ln_w + l * dim,
-                           w->ffn_ln_b + l * dim, dim,
-                           (uint8_t)l, (uint16_t)pos);
-            osc_ffn(l, pos);
+                matmul_emit(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim,
+                            OP_MUL_FFN_UP, (uint8_t)l, (uint16_t)q_pos);
+                for (int i = 0; i < hidden_dim; i++) {
+                    float prev = hb[i];
+                    float biased = prev + bup_ptr[i];
+                    EMIT(OP_ADD_BIAS_FFN_UP, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         prev, bup_ptr[i], biased);
+                    float g = gelu_scalar(biased);
+                    EMIT(OP_GELU, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         biased, 0.0f, g);
+                    hb[i] = g;
+                }
+                matmul_emit(proj, hb, w->wdown + l * dim * hidden_dim, hidden_dim, dim,
+                            OP_MUL_FFN_DOWN, (uint8_t)l, (uint16_t)q_pos);
+                for (int i = 0; i < dim; i++) {
+                    float prev = proj[i]; float out = prev + bdown_ptr[i];
+                    EMIT(OP_ADD_BIAS_FFN_DOWN, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         prev, bdown_ptr[i], out);
+                    proj[i] = out;
+                }
+                for (int i = 0; i < dim; i++) {
+                    float prev = proj[i]; float out = prev + x[i];
+                    EMIT(OP_ADD_RESIDUAL_FFN, l, LH_NA, (uint16_t)q_pos, (uint16_t)i,
+                         prev, x[i], out);
+                    proj[i] = out;
+                }
+                layernorm_emit(x, proj, w->ffn_ln_w + l * dim,
+                               w->ffn_ln_b + l * dim, dim,
+                               (uint8_t)l, (uint16_t)q_pos);
+                osc_ffn(l, q_pos);
+                // Axis 2: this token has finished a full transformer layer.
+                osc_token_layer(l, q_pos);
 #else
-            matmul(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim);
-            for (int i = 0; i < hidden_dim; i++) {
-                hb[i] = gelu_scalar(hb[i] + bup_ptr[i]);
-            }
-            matmul(proj, hb, w->wdown + l * dim * hidden_dim, hidden_dim, dim);
-            for (int i = 0; i < dim; i++) { proj[i] += bdown_ptr[i]; }
-            for (int i = 0; i < dim; i++) { proj[i] += x[i]; }
-            layernorm(x, proj, w->ffn_ln_w + l * dim,
-                      w->ffn_ln_b + l * dim, dim);
+                matmul(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim);
+                for (int i = 0; i < hidden_dim; i++) {
+                    hb[i] = gelu_scalar(hb[i] + bup_ptr[i]);
+                }
+                matmul(proj, hb, w->wdown + l * dim * hidden_dim, hidden_dim, dim);
+                for (int i = 0; i < dim; i++) { proj[i] += bdown_ptr[i]; }
+                for (int i = 0; i < dim; i++) { proj[i] += x[i]; }
+                layernorm(x, proj, w->ffn_ln_w + l * dim,
+                          w->ffn_ln_b + l * dim, dim);
 #endif
+            }
         }
 
 #ifdef INSTALLATION_MODE
+        // Axis 3: full layer for all tokens.
         osc_layer(l);
 #endif
     }
 
 #ifdef INSTALLATION_MODE
+    // Drain any partial batch so the next sequence's records start a clean
+    // OpMsg. /bert/sequence_end and /bert/done are fired by the caller.
     hook_flush_batch();
-    osc_done();
 #endif
 
     return s->x; // (n_tokens, dim) hidden states
@@ -1006,32 +1094,43 @@ long time_in_ms(void) {
 int main(int argc, char* argv[]) {
     char* checkpoint_path = NULL;
     char* tokens_path = NULL;
+    char* corpus_path = NULL;
     int zmq_port = ZMQ_DEFAULT_PORT;
 
-    // Parse arguments
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <checkpoint.bin> [tokens.txt] [-z PORT]\n",
+        fprintf(stderr,
+                "Usage: %s <checkpoint.bin> [tokens.txt | --corpus corpus.bin] [-z PORT]\n",
                 argv[0]);
-        fprintf(stderr, "  tokens.txt: one token ID per line (0-30521)\n");
+        fprintf(stderr, "  tokens.txt: one token ID per line (0-30521); single forward pass\n");
+        fprintf(stderr, "  --corpus corpus.bin: multi-sequence installation feed (NSBR format)\n");
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
-        fprintf(stderr, "  If tokens.txt omitted, reads from stdin\n");
+        fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
         exit(EXIT_FAILURE);
     }
     checkpoint_path = argv[1];
 
-    int arg_idx = 2;
-    if (arg_idx < argc && argv[arg_idx][0] != '-') {
-        tokens_path = argv[arg_idx++];
-    }
-    for (int i = arg_idx; i < argc; i += 2) {
-        if (i + 1 >= argc) break;
-        if (strcmp(argv[i], "-z") == 0) {
-            zmq_port = atoi(argv[i + 1]);
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) {
+            corpus_path = argv[++i];
+        } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
+            zmq_port = atoi(argv[++i]);
+        } else if (argv[i][0] != '-') {
+            tokens_path = argv[i];
         }
     }
 
-    // Build model
+    if (corpus_path && tokens_path) {
+        fprintf(stderr, "Error: --corpus and a positional tokens.txt are mutually exclusive.\n");
+        exit(EXIT_FAILURE);
+    }
+#ifndef INSTALLATION_MODE
+    if (corpus_path) {
+        fprintf(stderr, "Error: --corpus is only supported in INSTALLATION_MODE (use bert_install).\n");
+        exit(EXIT_FAILURE);
+    }
+#endif
+
     Model model;
     build_model(&model, checkpoint_path);
     Config* p = &model.config;
@@ -1042,7 +1141,99 @@ int main(int argc, char* argv[]) {
             p->dim, p->hidden_dim, p->n_layers, p->n_heads,
             p->vocab_size, p->seq_len);
 
-    // Read tokens
+#ifdef INSTALLATION_MODE
+    if (corpus_path) {
+        // ---------- Multi-sequence corpus mode ----------
+        int fd = open(corpus_path, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "open(%s): %s\n", corpus_path, strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            fprintf(stderr, "fstat: %s\n", strerror(errno)); exit(EXIT_FAILURE);
+        }
+        size_t fsize = (size_t)st.st_size;
+        void *base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (base == MAP_FAILED) {
+            fprintf(stderr, "mmap: %s\n", strerror(errno)); exit(EXIT_FAILURE);
+        }
+
+        const CorpusHeader *hdr = (const CorpusHeader*)base;
+        if (hdr->magic != CORPUS_MAGIC) {
+            fprintf(stderr, "Bad corpus magic: 0x%08x (want 0x%08x)\n",
+                    hdr->magic, CORPUS_MAGIC); exit(EXIT_FAILURE);
+        }
+        if (hdr->version != CORPUS_VERSION) {
+            fprintf(stderr, "Unsupported corpus version: %u (want %u)\n",
+                    hdr->version, CORPUS_VERSION); exit(EXIT_FAILURE);
+        }
+        const CorpusSource *src_tbl =
+            (const CorpusSource*)((const char*)base + sizeof(CorpusHeader));
+        const CorpusSeq *seq_tbl =
+            (const CorpusSeq*)((const char*)src_tbl
+                + (size_t)hdr->n_sources * sizeof(CorpusSource));
+        size_t data_offset = sizeof(CorpusHeader)
+            + (size_t)hdr->n_sources * sizeof(CorpusSource)
+            + (size_t)hdr->n_seqs * sizeof(CorpusSeq);
+        if (data_offset > fsize) {
+            fprintf(stderr, "Corpus header/tables exceed file size.\n");
+            exit(EXIT_FAILURE);
+        }
+        const int32_t *data_base = (const int32_t*)base;  // byte_offset is absolute
+
+        fprintf(stderr, "Corpus: %u sources, %u sequences, %llu tokens\n",
+                hdr->n_sources, hdr->n_seqs,
+                (unsigned long long)hdr->total_tokens);
+
+        // Build a flat seq_lens array for hook_init_corpus.
+        uint32_t *seq_lens = (uint32_t*)malloc(hdr->n_seqs * sizeof(uint32_t));
+        for (uint32_t i = 0; i < hdr->n_seqs; i++) seq_lens[i] = seq_tbl[i].seq_len;
+        hook_init_corpus(seq_lens, (int)hdr->n_seqs,
+                         p->dim, p->hidden_dim, p->n_layers, p->n_heads,
+                         zmq_port);
+        free(seq_lens);
+
+        int max_tokens = p->seq_len;
+        int *tokens = (int*)malloc(max_tokens * sizeof(int));
+
+        long t_start = time_in_ms();
+        for (uint32_t i = 0; i < hdr->n_seqs; i++) {
+            uint32_t seq_len = seq_tbl[i].seq_len;
+            if (seq_len == 0 || seq_len > (uint32_t)max_tokens) {
+                fprintf(stderr, "[corpus] seq %u: invalid seq_len=%u\n", i, seq_len);
+                exit(EXIT_FAILURE);
+            }
+            const int32_t *src = (const int32_t*)
+                ((const char*)data_base + seq_tbl[i].byte_offset);
+            // Validate token range and copy into the int buffer used by forward().
+            for (uint32_t k = 0; k < seq_len; k++) {
+                int32_t tok = src[k];
+                if (tok < 0 || tok >= p->vocab_size) {
+                    fprintf(stderr, "[corpus] seq %u tok %u out of range: %d\n",
+                            i, k, tok); exit(EXIT_FAILURE);
+                }
+                tokens[k] = (int)tok;
+            }
+
+            osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
+            (void)forward(&model, tokens, (int)seq_len);
+            osc_sequence_end((int)i);
+        }
+        long t_end = time_in_ms();
+        fprintf(stderr, "Corpus pass: %ld ms\n", t_end - t_start);
+
+        osc_done();
+        hook_cleanup();
+        free(tokens);
+        munmap(base, fsize);
+        close(fd);
+        free_model(&model);
+        return 0;
+    }
+#endif // INSTALLATION_MODE corpus branch
+
+    // ---------- Legacy single-sequence path (dev + install) ----------
     int max_tokens = p->seq_len;
     int* tokens = (int*)malloc(max_tokens * sizeof(int));
     int n_tokens = 0;
@@ -1073,18 +1264,16 @@ int main(int argc, char* argv[]) {
 #ifdef INSTALLATION_MODE
     hook_init(n_tokens, p->dim, p->hidden_dim, p->n_layers, p->n_heads,
               zmq_port);
+    osc_sequence_start(0, 0, n_tokens);
 #endif
 
-    // Forward pass
     long start = time_in_ms();
     float* hidden = forward(&model, tokens, n_tokens);
     long end = time_in_ms();
 
-    // Print results
     fprintf(stderr, "Forward pass: %ld ms\n", end - start);
 
 #ifndef INSTALLATION_MODE
-    // In dev mode, print hidden states to stdout
     printf("Hidden states (%d x %d):\n", n_tokens, p->dim);
     for (int pos = 0; pos < n_tokens; pos++) {
         printf("  token[%d] (id=%d): [", pos, tokens[pos]);
@@ -1095,17 +1284,16 @@ int main(int argc, char* argv[]) {
         printf(", ...]\n");
     }
 #else
-    // In installation mode, events already emitted to stdout
-    // Print hidden states summary to stderr for debugging
     fprintf(stderr, "First hidden state: [");
     for (int i = 0; i < 5; i++) {
         fprintf(stderr, "%.6f", hidden[i]);
         if (i < 4) fprintf(stderr, ", ");
     }
     fprintf(stderr, ", ...]\n");
+    osc_sequence_end(0);
+    osc_done();
 #endif
 
-    // Cleanup
     free(tokens);
     free_model(&model);
 #ifdef INSTALLATION_MODE

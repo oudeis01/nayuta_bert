@@ -154,6 +154,8 @@ typedef struct {
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
+#include <time.h>
 
 #define ZMQ_HWM 3000
 #define ZMQ_DEFAULT_PORT 5555
@@ -166,6 +168,12 @@ typedef struct {
 #define CORPUS_MAGIC    0x4E534252u  // "NSBR"
 #define CORPUS_VERSION  1
 #define CORPUS_NAME_LEN 56
+
+// Checkpoint format (single file, atomic rename on save).
+// Cadence: every /bert/token_layer event, gated by wall-clock interval.
+// Saves enough state to resume mid-layer at q_pos boundary.
+#define CKPT_MAGIC   0x4E435054u  // "NCPT"
+#define CKPT_VERSION 1
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -187,6 +195,27 @@ typedef struct __attribute__((packed)) {
     uint32_t seq_len;
     uint64_t byte_offset;
 } CorpusSeq;     // 16 bytes
+
+// Checkpoint header. Followed by tokens[n_tokens] (int32) and four
+// (n_tokens × dim) float tensors (x, q, k, v) — RunState slice needed to
+// resume forward() at (layer_idx, next_q_pos). When layer_idx==0 and
+// next_q_pos==0 the tensors are unused but still written for format
+// uniformity (worst case ~6 MB at N=512, dim=768).
+typedef struct __attribute__((packed)) {
+    uint32_t magic;             // CKPT_MAGIC
+    uint32_t version;           // CKPT_VERSION
+    uint32_t corpus_n_sources;  // identity check vs corpus.bin header
+    uint32_t corpus_n_seqs;
+    uint64_t corpus_total_tokens;
+    uint64_t corpus_start_unix; // wall-clock epoch of very first run
+    uint64_t op_count;          // cumulative ops at this checkpoint
+    uint32_t seq_idx;           // 0..n_seqs (== n_seqs => corpus complete)
+    uint32_t layer_idx;         // 0..n_layers-1
+    uint32_t next_q_pos;        // 0..n_tokens-1
+    uint32_t n_tokens;          // for payload sizing
+    uint32_t dim;               // for payload sizing
+    uint32_t reserved;
+} CkptHeader;  // 64 bytes
 
 #define POS_NA  ((uint16_t)0xFFFF)
 #define LH_NA   ((uint8_t)0xFF)
@@ -247,13 +276,26 @@ typedef struct {
     unsigned long long op_count;
     unsigned long long op_total;
     int n_tokens;
-    struct timespec start_time;
+    struct timespec start_time;       // CLOCK_MONOTONIC, for /bert/clock elapsed
+    uint64_t corpus_start_unix;       // CLOCK_REALTIME epoch, persisted via ckpt
     unsigned long long next_clock;
     void *zmq_ctx;
     void *zmq_push;
     lo_address osc_addr;
     OpMsg msg;
     int batch_idx;
+
+    // Checkpoint / shutdown control
+    const char *ckpt_path;            // NULL => ckpt disabled
+    long long ckpt_interval_ms;       // wall-clock interval between saves
+    long long last_ckpt_mono_ms;      // monotonic ms at last save
+    volatile sig_atomic_t shutdown_requested;
+    int early_shutdown;               // suppress parity warning on signal-driven exit
+
+    // Corpus identity (for ckpt validation)
+    uint32_t corpus_n_sources;
+    uint32_t corpus_n_seqs;
+    uint64_t corpus_total_tokens;
 } HookCtx;
 
 static HookCtx g_hook;
@@ -302,10 +344,9 @@ unsigned long long ops_for_sequence(int n_tokens, int dim, int hidden_dim,
     return emb + L * per_layer;
 }
 
-// Set up sockets, OSC target, clock, message buffer. Caller fills op_total.
+// Set up sockets, OSC target, message buffer. Caller fills op_total/op_count
+// and next_clock (so resume can restart at non-zero op_count).
 static void hook_init_common(int zmq_port) {
-    g_hook.op_count = 0;
-    g_hook.next_clock = CLOCK_INTERVAL;
     g_hook.batch_idx = 0;
     memset(&g_hook.msg, 0, sizeof(OpMsg));
     g_hook.msg.version = PROTOCOL_VERSION;
@@ -344,23 +385,60 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
                int zmq_port) {
     g_hook.op_total = ops_for_sequence(n_tokens, dim, hidden_dim,
                                        n_layers, n_heads);
+    g_hook.op_count = 0;
+    g_hook.next_clock = CLOCK_INTERVAL;
     g_hook.n_tokens = n_tokens;
+    g_hook.corpus_start_unix = 0;
+    g_hook.ckpt_path = NULL;
+    g_hook.ckpt_interval_ms = 0;
+    g_hook.shutdown_requested = 0;
+    g_hook.early_shutdown = 0;
     hook_init_common(zmq_port);
 }
 
-// Multi-sequence corpus mode: total op_total is the sum across all sequences.
+// Multi-sequence corpus mode. resume_op_count and corpus_start_unix come from
+// a checkpoint when resuming, otherwise pass 0 / time(NULL). corpus_n_sources
+// / corpus_n_seqs / corpus_total_tokens are stored for ckpt identity checks.
+// ckpt_path = NULL disables checkpoint writing.
 void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
                       int dim, int hidden_dim, int n_layers, int n_heads,
-                      int zmq_port) {
+                      int zmq_port,
+                      unsigned long long resume_op_count,
+                      uint64_t corpus_start_unix,
+                      uint32_t corpus_n_sources, uint32_t corpus_n_seqs,
+                      uint64_t corpus_total_tokens,
+                      const char *ckpt_path,
+                      long long ckpt_interval_ms) {
     unsigned long long total = 0;
     for (int i = 0; i < n_seqs; i++) {
         total += ops_for_sequence((int)seq_lens[i], dim, hidden_dim,
                                   n_layers, n_heads);
     }
     g_hook.op_total = total;
-    g_hook.n_tokens = 0; // not meaningful in corpus mode
+    g_hook.op_count = resume_op_count;
+    g_hook.next_clock = ((resume_op_count / CLOCK_INTERVAL) + 1) * CLOCK_INTERVAL;
+    g_hook.n_tokens = 0;
+    g_hook.corpus_start_unix = corpus_start_unix;
+    g_hook.corpus_n_sources = corpus_n_sources;
+    g_hook.corpus_n_seqs = corpus_n_seqs;
+    g_hook.corpus_total_tokens = corpus_total_tokens;
+    g_hook.ckpt_path = ckpt_path;
+    g_hook.ckpt_interval_ms = ckpt_interval_ms;
+    g_hook.shutdown_requested = 0;
+    g_hook.early_shutdown = 0;
     hook_init_common(zmq_port);
-    fprintf(stderr, "[hook] corpus mode: %d sequences\n", n_seqs);
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        g_hook.last_ckpt_mono_ms =
+            (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    }
+    fprintf(stderr, "[hook] corpus mode: %d sequences (resume_op_count=%llu)\n",
+            n_seqs, resume_op_count);
+    if (ckpt_path) {
+        fprintf(stderr, "[hook] ckpt: path=%s interval=%lld ms\n",
+                ckpt_path, ckpt_interval_ms);
+    }
 }
 
 // Flush current OpMsg batch over ZeroMQ PUSH (blocks if HWM reached).
@@ -377,7 +455,7 @@ static void hook_flush_batch(void) {
 
 void hook_cleanup(void) {
     hook_flush_batch();
-    if (g_hook.op_count != g_hook.op_total) {
+    if (!g_hook.early_shutdown && g_hook.op_count != g_hook.op_total) {
         fprintf(stderr,
                 "[hook] WARNING: op_count(%llu) != op_total(%llu); diff=%lld\n",
                 g_hook.op_count, g_hook.op_total,
@@ -477,6 +555,244 @@ static void osc_sequence_end(int seq_idx) {
 // Axis 5: corpus pass complete.
 static void osc_done(void) {
     lo_send(g_hook.osc_addr, "/bert/done", "h", (int64_t)g_hook.op_count);
+}
+// Resume: emitted once after a successful ckpt load, before any other event
+// from the resumed run. Lets consumers reset / suppress duplicate state.
+static void osc_resume(int seq_idx, int layer_idx, int next_q_pos) {
+    lo_send(g_hook.osc_addr, "/bert/resume", "iiih",
+            seq_idx, layer_idx, next_q_pos, (int64_t)g_hook.op_count);
+}
+
+// ----------------------------------------------------------------------------
+// Signal handler: SIGTERM / SIGINT / SIGHUP set a flag; the next
+// /bert/token_layer hook detects it, saves a final ckpt, and exits cleanly.
+static void shutdown_handler(int signo) {
+    (void)signo;
+    g_hook.shutdown_requested = 1;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = shutdown_handler;
+    sigemptyset(&sa.sa_mask);
+    // No SA_RESTART: a blocked zmq_send returning EINTR is the right signal
+    // to stop emitting; the producer will exit at the next token_layer check.
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGHUP,  &sa, NULL);
+}
+
+// ----------------------------------------------------------------------------
+// Checkpoint I/O. Atomic save: write to <path>.tmp, fsync, rename, fsync dir.
+// Identity check on load uses the corpus.bin header triplet.
+
+static int ckpt_save(const char *path,
+                     int seq_idx, int layer_idx, int next_q_pos,
+                     const int *tokens, const RunState *s,
+                     int n_tokens, int dim) {
+    char tmp_path[1024];
+    if ((size_t)snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path)
+        >= sizeof(tmp_path)) {
+        fprintf(stderr, "[ckpt] path too long\n");
+        return -1;
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "[ckpt] open(%s): %s\n", tmp_path, strerror(errno));
+        return -1;
+    }
+
+    CkptHeader hdr = {0};
+    hdr.magic = CKPT_MAGIC;
+    hdr.version = CKPT_VERSION;
+    hdr.corpus_n_sources = g_hook.corpus_n_sources;
+    hdr.corpus_n_seqs = g_hook.corpus_n_seqs;
+    hdr.corpus_total_tokens = g_hook.corpus_total_tokens;
+    hdr.corpus_start_unix = g_hook.corpus_start_unix;
+    hdr.op_count = g_hook.op_count;
+    hdr.seq_idx = (uint32_t)seq_idx;
+    hdr.layer_idx = (uint32_t)layer_idx;
+    hdr.next_q_pos = (uint32_t)next_q_pos;
+    hdr.n_tokens = (uint32_t)n_tokens;
+    hdr.dim = (uint32_t)dim;
+
+    size_t tensor_bytes = (size_t)n_tokens * (size_t)dim * sizeof(float);
+    size_t tokens_bytes = (size_t)n_tokens * sizeof(int32_t);
+
+    int ok = 1;
+    if (write(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) ok = 0;
+    if (ok && n_tokens > 0) {
+        int32_t *tokens32 = (int32_t*)malloc(tokens_bytes);
+        if (!tokens32) { ok = 0; }
+        else {
+            for (int i = 0; i < n_tokens; i++) tokens32[i] = (int32_t)tokens[i];
+            if (write(fd, tokens32, tokens_bytes) != (ssize_t)tokens_bytes) ok = 0;
+            free(tokens32);
+        }
+    }
+    if (ok && tensor_bytes > 0) {
+        if (write(fd, s->x, tensor_bytes) != (ssize_t)tensor_bytes) ok = 0;
+        if (ok && write(fd, s->q, tensor_bytes) != (ssize_t)tensor_bytes) ok = 0;
+        if (ok && write(fd, s->k, tensor_bytes) != (ssize_t)tensor_bytes) ok = 0;
+        if (ok && write(fd, s->v, tensor_bytes) != (ssize_t)tensor_bytes) ok = 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "[ckpt] write failed: %s\n", strerror(errno));
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    if (fsync(fd) != 0) {
+        fprintf(stderr, "[ckpt] fsync(tmp): %s\n", strerror(errno));
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    close(fd);
+
+    if (rename(tmp_path, path) != 0) {
+        fprintf(stderr, "[ckpt] rename: %s\n", strerror(errno));
+        return -1;
+    }
+    // fsync containing directory so the rename itself is durable.
+    char dir_path[1024];
+    snprintf(dir_path, sizeof(dir_path), "%s", path);
+    char *slash = strrchr(dir_path, '/');
+    const char *dirname = slash ? (*slash = '\0', dir_path) : ".";
+    int dfd = open(dirname, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+    return 0;
+}
+
+static int ckpt_load(const char *path,
+                     uint32_t corpus_n_sources, uint32_t corpus_n_seqs,
+                     uint64_t corpus_total_tokens,
+                     CkptHeader *out_hdr,
+                     int **out_tokens,
+                     float **out_x, float **out_q,
+                     float **out_k, float **out_v) {
+    *out_tokens = NULL;
+    *out_x = *out_q = *out_k = *out_v = NULL;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[ckpt] open(%s): %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (read(fd, out_hdr, sizeof(*out_hdr)) != (ssize_t)sizeof(*out_hdr)) {
+        fprintf(stderr, "[ckpt] short read on header\n");
+        close(fd); return -1;
+    }
+    if (out_hdr->magic != CKPT_MAGIC) {
+        fprintf(stderr, "[ckpt] bad magic: 0x%08x (want 0x%08x)\n",
+                out_hdr->magic, CKPT_MAGIC);
+        close(fd); return -1;
+    }
+    if (out_hdr->version != CKPT_VERSION) {
+        fprintf(stderr, "[ckpt] unsupported version %u\n", out_hdr->version);
+        close(fd); return -1;
+    }
+    if (out_hdr->corpus_n_sources != corpus_n_sources
+     || out_hdr->corpus_n_seqs    != corpus_n_seqs
+     || out_hdr->corpus_total_tokens != corpus_total_tokens) {
+        fprintf(stderr,
+                "[ckpt] identity mismatch: ckpt(%u/%u/%llu) vs corpus(%u/%u/%llu)\n",
+                out_hdr->corpus_n_sources, out_hdr->corpus_n_seqs,
+                (unsigned long long)out_hdr->corpus_total_tokens,
+                corpus_n_sources, corpus_n_seqs,
+                (unsigned long long)corpus_total_tokens);
+        close(fd); return -1;
+    }
+    int n_tokens = (int)out_hdr->n_tokens;
+    int dim = (int)out_hdr->dim;
+    if (n_tokens > 0) {
+        size_t tokens_bytes = (size_t)n_tokens * sizeof(int32_t);
+        size_t tensor_bytes = (size_t)n_tokens * (size_t)dim * sizeof(float);
+        int32_t *tokens32 = (int32_t*)malloc(tokens_bytes);
+        *out_x = (float*)malloc(tensor_bytes);
+        *out_q = (float*)malloc(tensor_bytes);
+        *out_k = (float*)malloc(tensor_bytes);
+        *out_v = (float*)malloc(tensor_bytes);
+        *out_tokens = (int*)malloc((size_t)n_tokens * sizeof(int));
+        if (!tokens32 || !*out_x || !*out_q || !*out_k || !*out_v || !*out_tokens) {
+            fprintf(stderr, "[ckpt] malloc failed on payload\n");
+            close(fd); return -1;
+        }
+        if (read(fd, tokens32, tokens_bytes) != (ssize_t)tokens_bytes
+         || read(fd, *out_x, tensor_bytes) != (ssize_t)tensor_bytes
+         || read(fd, *out_q, tensor_bytes) != (ssize_t)tensor_bytes
+         || read(fd, *out_k, tensor_bytes) != (ssize_t)tensor_bytes
+         || read(fd, *out_v, tensor_bytes) != (ssize_t)tensor_bytes) {
+            fprintf(stderr, "[ckpt] short read on payload\n");
+            free(tokens32);
+            close(fd); return -1;
+        }
+        for (int i = 0; i < n_tokens; i++) (*out_tokens)[i] = (int)tokens32[i];
+        free(tokens32);
+    }
+    close(fd);
+    return 0;
+}
+
+// Called from forward_from() after each /bert/token_layer event. Decides
+// whether to save a checkpoint based on shutdown_requested (always) or the
+// wall-clock interval (if --checkpoint is enabled). On shutdown, exits.
+//
+// `q_pos_done` is the q_pos that just completed; the next q_pos to compute
+// on resume is q_pos_done + 1 (normalized through layer / seq boundaries).
+static void hook_check_ckpt(int seq_idx, int layer_idx, int q_pos_done,
+                            const int *tokens, const RunState *s,
+                            int n_tokens, int dim, int n_layers) {
+    if (!g_hook.ckpt_path && !g_hook.shutdown_requested) return;
+
+    int do_save = g_hook.shutdown_requested ? 1 : 0;
+    if (!do_save && g_hook.ckpt_path) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long now_ms =
+            (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (now_ms - g_hook.last_ckpt_mono_ms >= g_hook.ckpt_interval_ms) {
+            do_save = 1;
+        }
+    }
+    if (!do_save) return;
+
+    // Normalize: encode "next state to execute" rather than "what just finished".
+    int save_seq = seq_idx;
+    int save_layer = layer_idx;
+    int save_q = q_pos_done + 1;
+    if (save_q >= n_tokens) {
+        save_q = 0;
+        save_layer += 1;
+        if (save_layer >= n_layers) {
+            save_layer = 0;
+            save_seq += 1;
+        }
+    }
+
+    if (g_hook.ckpt_path) {
+        // Drain pending OpRecs first so consumer state is consistent with ckpt.
+        hook_flush_batch();
+        if (ckpt_save(g_hook.ckpt_path, save_seq, save_layer, save_q,
+                      tokens, s, n_tokens, dim) == 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            g_hook.last_ckpt_mono_ms =
+                (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+            fprintf(stderr,
+                    "[ckpt] saved: seq=%d layer=%d q_pos=%d op=%llu\n",
+                    save_seq, save_layer, save_q, g_hook.op_count);
+        }
+    }
+
+    if (g_hook.shutdown_requested) {
+        fprintf(stderr, "[hook] shutdown requested; clean exit\n");
+        g_hook.early_shutdown = 1;
+        hook_cleanup();
+        _exit(0);
+    }
 }
 
 #endif // INSTALLATION_MODE
@@ -791,12 +1107,23 @@ static inline void softmax_emit(float* x, int size,
 // Processes entire sequence at once (bidirectional, not autoregressive).
 // Returns hidden states: (n_tokens, dim).
 //
-// forward() is sequence-scoped: it does not emit /bert/sequence_start,
+// forward_from() is sequence-scoped: it does not emit /bert/sequence_start,
 // /bert/sequence_end, or /bert/done. The caller (main()) brackets the
 // forward pass with sequence boundary events and fires /bert/done once
 // at the end of the entire run.
+//
+// Resume parameters (INSTALLATION_MODE only; ignored elsewhere):
+//   start_layer, start_q_pos: where to resume (0,0 = fresh).
+//   resume_x/q/k/v: RunState slices loaded from ckpt; copied into model->state
+//                   before the layer loop. Required when start_layer > 0 or
+//                   start_q_pos > 0; pass NULL for fresh.
+//   seq_idx is propagated to hook_check_ckpt for in-flight checkpoint writes.
 
-float* forward(Model* model, int* tokens, int n_tokens) {
+float* forward_from(Model* model, int* tokens, int n_tokens, int seq_idx,
+                    int start_layer, int start_q_pos,
+                    const float* resume_x, const float* resume_q,
+                    const float* resume_k, const float* resume_v) {
+    (void)seq_idx;  // unused outside INSTALLATION_MODE
     Config* p = &model->config;
     Weights* w = &model->weights;
     RunState* s = &model->state;
@@ -804,6 +1131,18 @@ float* forward(Model* model, int* tokens, int n_tokens) {
     int dim = p->dim;
     int hidden_dim = p->hidden_dim;
     int head_size = dim / p->n_heads;
+
+    int fresh = (start_layer == 0 && start_q_pos == 0 && resume_x == NULL);
+
+    if (!fresh) {
+        // Resume path: skip embedding, copy state from ckpt.
+        size_t tensor_bytes = (size_t)n_tokens * (size_t)dim * sizeof(float);
+        memcpy(s->x, resume_x, tensor_bytes);
+        if (resume_q) memcpy(s->q, resume_q, tensor_bytes);
+        if (resume_k) memcpy(s->k, resume_k, tensor_bytes);
+        if (resume_v) memcpy(s->v, resume_v, tensor_bytes);
+        goto layer_loop;
+    }
 
     // ================================================================
     // 1. EMBEDDINGS: word + position + token_type + LayerNorm
@@ -850,12 +1189,18 @@ float* forward(Model* model, int* tokens, int n_tokens) {
     // ================================================================
     // 2. TRANSFORMER LAYERS
     // ================================================================
-    for (int l = 0; l < p->n_layers; l++) {
+layer_loop:
+    for (int l = start_layer; l < p->n_layers; l++) {
+        int q_pos_init = (l == start_layer) ? start_q_pos : 0;
+        // Skip 2a only when resuming mid-layer: ckpt-loaded q/k/v are valid
+        // for layer L; recomputing 2a from a partially-mutated s->x would
+        // produce wrong values for rows already updated by previous q_pos.
+        int skip_2a = (l == start_layer && start_q_pos > 0);
 
         // ------------------------------------------------------------
         // 2a. Q, K, V projections for all positions
         // ------------------------------------------------------------
-        for (int pos = 0; pos < n_tokens; pos++) {
+        if (!skip_2a) for (int pos = 0; pos < n_tokens; pos++) {
             float* x = s->x + pos * dim;
             float* qv = s->q + pos * dim;
             float* kv = s->k + pos * dim;
@@ -910,7 +1255,7 @@ float* forward(Model* model, int* tokens, int n_tokens) {
         // bit-identical while making "1 token finishes a full layer" a single
         // observable moment (Axis 2).
         // ------------------------------------------------------------
-        for (int q_pos = 0; q_pos < n_tokens; q_pos++) {
+        for (int q_pos = q_pos_init; q_pos < n_tokens; q_pos++) {
 
             // ---- 2b. attention for q_pos across all 12 heads ----
             for (int h = 0; h < p->n_heads; h++) {
@@ -1050,6 +1395,11 @@ float* forward(Model* model, int* tokens, int n_tokens) {
                 osc_ffn(l, q_pos);
                 // Axis 2: this token has finished a full transformer layer.
                 osc_token_layer(l, q_pos);
+                // Checkpoint / shutdown handling at the natural mid-layer
+                // boundary. Saves to disk if wallclock interval elapsed or
+                // a shutdown signal was received; on shutdown, exits.
+                hook_check_ckpt(seq_idx, l, q_pos, tokens, s,
+                                n_tokens, dim, p->n_layers);
 #else
                 matmul(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim);
                 for (int i = 0; i < hidden_dim; i++) {
@@ -1079,6 +1429,14 @@ float* forward(Model* model, int* tokens, int n_tokens) {
     return s->x; // (n_tokens, dim) hidden states
 }
 
+// Legacy entry point: fresh forward pass from token 0 / layer 0.
+float* forward(Model* model, int* tokens, int n_tokens) {
+    return forward_from(model, tokens, n_tokens,
+                        /*seq_idx=*/0,
+                        /*start_layer=*/0, /*start_q_pos=*/0,
+                        NULL, NULL, NULL, NULL);
+}
+
 // ----------------------------------------------------------------------------
 // Utilities
 
@@ -1095,14 +1453,20 @@ int main(int argc, char* argv[]) {
     char* checkpoint_path = NULL;
     char* tokens_path = NULL;
     char* corpus_path = NULL;
+    const char* ckpt_path = NULL;
+    const char* resume_path = NULL;
+    long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
 
     if (argc < 2) {
         fprintf(stderr,
-                "Usage: %s <checkpoint.bin> [tokens.txt | --corpus corpus.bin] [-z PORT]\n",
+                "Usage: %s <weights.bin> [tokens.txt | --corpus corpus.bin] [options]\n",
                 argv[0]);
         fprintf(stderr, "  tokens.txt: one token ID per line (0-30521); single forward pass\n");
         fprintf(stderr, "  --corpus corpus.bin: multi-sequence installation feed (NSBR format)\n");
+        fprintf(stderr, "  --checkpoint PATH: write checkpoints (atomic) at /bert/token_layer\n");
+        fprintf(stderr, "  --checkpoint-every-minutes M: wallclock cadence (default 30)\n");
+        fprintf(stderr, "  --resume PATH: load PATH and continue (requires --corpus)\n");
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
@@ -1113,6 +1477,17 @@ int main(int argc, char* argv[]) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) {
             corpus_path = argv[++i];
+        } else if (strcmp(argv[i], "--checkpoint") == 0 && i + 1 < argc) {
+            ckpt_path = argv[++i];
+        } else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) {
+            resume_path = argv[++i];
+        } else if (strcmp(argv[i], "--checkpoint-every-minutes") == 0 && i + 1 < argc) {
+            double m = atof(argv[++i]);
+            if (m <= 0.0) {
+                fprintf(stderr, "Error: --checkpoint-every-minutes must be > 0\n");
+                exit(EXIT_FAILURE);
+            }
+            ckpt_interval_ms = (long long)(m * 60000.0);
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             zmq_port = atoi(argv[++i]);
         } else if (argv[i][0] != '-') {
@@ -1125,11 +1500,15 @@ int main(int argc, char* argv[]) {
         exit(EXIT_FAILURE);
     }
 #ifndef INSTALLATION_MODE
-    if (corpus_path) {
-        fprintf(stderr, "Error: --corpus is only supported in INSTALLATION_MODE (use bert_install).\n");
+    if (corpus_path || ckpt_path || resume_path) {
+        fprintf(stderr, "Error: --corpus / --checkpoint / --resume require INSTALLATION_MODE (use bert_install).\n");
         exit(EXIT_FAILURE);
     }
 #endif
+    if (resume_path && !corpus_path) {
+        fprintf(stderr, "Error: --resume requires --corpus.\n");
+        exit(EXIT_FAILURE);
+    }
 
     Model model;
     build_model(&model, checkpoint_path);
@@ -1189,16 +1568,67 @@ int main(int argc, char* argv[]) {
         // Build a flat seq_lens array for hook_init_corpus.
         uint32_t *seq_lens = (uint32_t*)malloc(hdr->n_seqs * sizeof(uint32_t));
         for (uint32_t i = 0; i < hdr->n_seqs; i++) seq_lens[i] = seq_tbl[i].seq_len;
+
+        // ---- Resume state (defaults: fresh corpus pass) ----
+        unsigned long long resume_op_count = 0;
+        uint64_t corpus_start_unix = (uint64_t)time(NULL);
+        int start_seq_idx = 0;
+        int start_layer = 0;
+        int start_q_pos = 0;
+        int *resume_tokens = NULL;
+        float *resume_x = NULL, *resume_q = NULL, *resume_k = NULL, *resume_v = NULL;
+        CkptHeader ckpt_hdr = {0};
+
+        if (resume_path) {
+            if (ckpt_load(resume_path,
+                          hdr->n_sources, hdr->n_seqs, hdr->total_tokens,
+                          &ckpt_hdr, &resume_tokens,
+                          &resume_x, &resume_q, &resume_k, &resume_v) != 0) {
+                fprintf(stderr, "[main] resume failed; aborting\n");
+                exit(EXIT_FAILURE);
+            }
+            resume_op_count = ckpt_hdr.op_count;
+            corpus_start_unix = ckpt_hdr.corpus_start_unix;
+            start_seq_idx = (int)ckpt_hdr.seq_idx;
+            start_layer = (int)ckpt_hdr.layer_idx;
+            start_q_pos = (int)ckpt_hdr.next_q_pos;
+            fprintf(stderr,
+                    "[main] resume: seq=%d layer=%d q_pos=%d op=%llu start_unix=%llu\n",
+                    start_seq_idx, start_layer, start_q_pos,
+                    resume_op_count, (unsigned long long)corpus_start_unix);
+        }
+
+        install_signal_handlers();
+
         hook_init_corpus(seq_lens, (int)hdr->n_seqs,
                          p->dim, p->hidden_dim, p->n_layers, p->n_heads,
-                         zmq_port);
+                         zmq_port,
+                         resume_op_count, corpus_start_unix,
+                         hdr->n_sources, hdr->n_seqs, hdr->total_tokens,
+                         ckpt_path, ckpt_interval_ms);
         free(seq_lens);
+
+        // Fully-done resume: ckpt indicates the last sequence already finished.
+        if (start_seq_idx >= (int)hdr->n_seqs) {
+            fprintf(stderr, "[main] ckpt indicates corpus complete; emitting /bert/done and exiting\n");
+            osc_resume(start_seq_idx, 0, 0);
+            osc_done();
+            hook_cleanup();
+            free(resume_tokens); free(resume_x); free(resume_q);
+            free(resume_k); free(resume_v);
+            munmap(base, fsize); close(fd); free_model(&model);
+            return 0;
+        }
+
+        if (resume_path) {
+            osc_resume(start_seq_idx, start_layer, start_q_pos);
+        }
 
         int max_tokens = p->seq_len;
         int *tokens = (int*)malloc(max_tokens * sizeof(int));
 
         long t_start = time_in_ms();
-        for (uint32_t i = 0; i < hdr->n_seqs; i++) {
+        for (uint32_t i = (uint32_t)start_seq_idx; i < hdr->n_seqs; i++) {
             uint32_t seq_len = seq_tbl[i].seq_len;
             if (seq_len == 0 || seq_len > (uint32_t)max_tokens) {
                 fprintf(stderr, "[corpus] seq %u: invalid seq_len=%u\n", i, seq_len);
@@ -1206,7 +1636,6 @@ int main(int argc, char* argv[]) {
             }
             const int32_t *src = (const int32_t*)
                 ((const char*)data_base + seq_tbl[i].byte_offset);
-            // Validate token range and copy into the int buffer used by forward().
             for (uint32_t k = 0; k < seq_len; k++) {
                 int32_t tok = src[k];
                 if (tok < 0 || tok >= p->vocab_size) {
@@ -1216,9 +1645,48 @@ int main(int argc, char* argv[]) {
                 tokens[k] = (int)tok;
             }
 
-            osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
-            (void)forward(&model, tokens, (int)seq_len);
+            int is_resumed_seq = (resume_path && (int)i == start_seq_idx);
+            int mid_seq_resume = (is_resumed_seq && (start_layer > 0 || start_q_pos > 0));
+
+            if (mid_seq_resume) {
+                // Belt-and-suspenders: ckpt's saved tokens must equal the
+                // tokens we're about to feed into forward_from() — otherwise
+                // identity-matched corpus is being reused with mutated data.
+                if ((uint32_t)ckpt_hdr.n_tokens != seq_len) {
+                    fprintf(stderr,
+                            "[main] resume token-count mismatch: ckpt=%u corpus=%u\n",
+                            ckpt_hdr.n_tokens, seq_len);
+                    exit(EXIT_FAILURE);
+                }
+                for (uint32_t k = 0; k < seq_len; k++) {
+                    if (resume_tokens[k] != tokens[k]) {
+                        fprintf(stderr,
+                                "[main] resume token mismatch at %u: ckpt=%d corpus=%d\n",
+                                k, resume_tokens[k], tokens[k]);
+                        exit(EXIT_FAILURE);
+                    }
+                }
+                // sequence_start was emitted before the crash; do not refire.
+                (void)forward_from(&model, tokens, (int)seq_len, (int)i,
+                                   start_layer, start_q_pos,
+                                   resume_x, resume_q, resume_k, resume_v);
+            } else {
+                osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
+                (void)forward_from(&model, tokens, (int)seq_len, (int)i,
+                                   0, 0, NULL, NULL, NULL, NULL);
+            }
             osc_sequence_end((int)i);
+
+            // After processing the resumed seq, free ckpt buffers (no longer needed).
+            if (is_resumed_seq) {
+                free(resume_tokens); resume_tokens = NULL;
+                free(resume_x); resume_x = NULL;
+                free(resume_q); resume_q = NULL;
+                free(resume_k); resume_k = NULL;
+                free(resume_v); resume_v = NULL;
+                start_layer = 0;
+                start_q_pos = 0;
+            }
         }
         long t_end = time_in_ms();
         fprintf(stderr, "Corpus pass: %ld ms\n", t_end - t_start);

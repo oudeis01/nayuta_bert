@@ -175,6 +175,50 @@ typedef struct {
 #define CKPT_MAGIC   0x4E435054u  // "NCPT"
 #define CKPT_VERSION 1
 
+// Whisper graph integration (§7 of integration design doc)
+#define WORDS_MAGIC  0x4E574252u  // "NWBR" — corpus_words.bin
+#define WORDS_VERSION 2            // v2: payload = lemma_id (was node_id in v1)
+#define GRAPH_MAGIC  0x57475242u  // "WGRB" — whisper_graph.bin
+#define GRAPH_VERSION 2            // v2: lemma-based graph (was surface-based in v1)
+#define LOOKUP_MAGIC 0x00524156u  // "VAR\0" — variant_lookup.bin
+#define NO_VARIANT   255u          // sentinel: no variant chosen
+#define WHISPER_MAX_NBR 10
+#define GRAPH_HEADER_SIZE 252
+
+typedef struct __attribute__((packed)) {
+    uint32_t node_id;
+    uint32_t count;
+    float    affinity[8];
+    uint8_t  is_bridge;
+    uint8_t  _pad[3];
+    uint32_t neighbor_off;
+    uint16_t n_neighbors;
+    uint16_t _pad2;
+} GraphNode;
+
+typedef struct __attribute__((packed)) {
+    uint32_t node_id;
+    float    dist;
+} GraphNeighbor;
+
+typedef struct {
+    int     fd;
+    size_t  file_size;
+    void   *base;
+    int     n_nodes;
+    int     words_fd;
+    size_t  words_file_size;
+    void   *words_base;
+    uint32_t corpus_n_seqs;
+    // variant_lookup.bin (optional — NULL if not loaded)
+    int      lookup_fd;
+    size_t   lookup_file_size;
+    void    *lookup_base;
+    uint32_t lookup_n_lemmas;
+    uint32_t lookup_k;
+    const uint8_t *lookup_table;  // [n_lemmas][lookup_k], NO_VARIANT=255
+} WhisperCtx;
+
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t version;
@@ -563,6 +607,226 @@ static void osc_resume(int seq_idx, int layer_idx, int next_q_pos) {
             seq_idx, layer_idx, next_q_pos, (int64_t)g_hook.op_count);
 }
 
+// OSC /bert/whisper layout (v2, lemma-based):
+//   int32  triggered_lemma_id
+//   int32  triggered_variant_idx   (always 0 = canonical surface)
+//   int32  is_bridge
+//   float  affinity[8]             (ecology..power)
+//   int32  n_nbrs
+//   n_nbrs × { int32 nbr_lemma_id, int32 nbr_variant_idx, float dist }
+//
+// nbr_variant_idx: precomputed closest surface variant of neighbor given the
+// triggered lemma as context (from variant_lookup.bin). 0 if lookup not loaded.
+static void osc_whisper(int32_t node_id, const GraphNode *gn,
+                        const WhisperCtx *wctx) {
+    if (!g_hook.osc_addr) return;
+    const GraphNeighbor *nbrs = (const GraphNeighbor *)
+        ((const char *)wctx->base + gn->neighbor_off);
+    int n = (int)gn->n_neighbors;
+    if (n > WHISPER_MAX_NBR) n = WHISPER_MAX_NBR;
+
+    lo_message msg = lo_message_new();
+    lo_message_add_int32(msg, node_id);
+    lo_message_add_int32(msg, 0);                  // triggered variant = 0 (canonical)
+    lo_message_add_int32(msg, (int32_t)gn->is_bridge);
+    for (int d = 0; d < 8; d++)
+        lo_message_add_float(msg, gn->affinity[d]);
+    lo_message_add_int32(msg, n);
+    for (int i = 0; i < n; i++) {
+        uint8_t var_idx = 0;
+        if (wctx->lookup_table
+                && (uint32_t)node_id < wctx->lookup_n_lemmas
+                && (uint32_t)i < wctx->lookup_k) {
+            uint8_t v = wctx->lookup_table[
+                (uint32_t)node_id * wctx->lookup_k + (uint32_t)i];
+            if (v != NO_VARIANT) var_idx = v;
+        }
+        lo_message_add_int32(msg, (int32_t)nbrs[i].node_id);
+        lo_message_add_int32(msg, (int32_t)var_idx);
+        lo_message_add_float(msg, nbrs[i].dist);
+    }
+    lo_send_message(g_hook.osc_addr, "/bert/whisper", msg);
+    lo_message_free(msg);
+}
+
+// ----------------------------------------------------------------------------
+// Whisper graph I/O
+
+static WhisperCtx *whisper_load(const char *corpus_path,
+                                const char *words_path,
+                                const char *graph_path,
+                                const char *lookup_path) {
+    // Validate corpus_words.bin against corpus.bin header
+    CorpusHeader corpus_hdr;
+    {
+        int fd = open(corpus_path, O_RDONLY);
+        if (fd < 0) { fprintf(stderr, "[whisper] open corpus: %s\n", strerror(errno)); return NULL; }
+        if (read(fd, &corpus_hdr, sizeof(corpus_hdr)) != (ssize_t)sizeof(corpus_hdr)) {
+            fprintf(stderr, "[whisper] corpus header read failed\n"); close(fd); return NULL;
+        }
+        close(fd);
+        if (corpus_hdr.magic != CORPUS_MAGIC) {
+            fprintf(stderr, "[whisper] bad corpus magic\n"); return NULL;
+        }
+    }
+
+    WhisperCtx *ctx = (WhisperCtx*)calloc(1, sizeof(WhisperCtx));
+    ctx->lookup_fd = -1;  // calloc zeroes all fields; -1 = not opened
+
+    // --- mmap corpus_words.bin ---
+    ctx->words_fd = open(words_path, O_RDONLY);
+    if (ctx->words_fd < 0) {
+        fprintf(stderr, "[whisper] open(%s): %s\n", words_path, strerror(errno));
+        free(ctx); return NULL;
+    }
+    struct stat ws;
+    if (fstat(ctx->words_fd, &ws) != 0) {
+        fprintf(stderr, "[whisper] fstat words: %s\n", strerror(errno));
+        close(ctx->words_fd); free(ctx); return NULL;
+    }
+    ctx->words_file_size = (size_t)ws.st_size;
+    ctx->words_base = mmap(NULL, ctx->words_file_size, PROT_READ, MAP_PRIVATE,
+                           ctx->words_fd, 0);
+    if (ctx->words_base == MAP_FAILED) {
+        fprintf(stderr, "[whisper] mmap words: %s\n", strerror(errno));
+        close(ctx->words_fd); free(ctx); return NULL;
+    }
+    {
+        const CorpusHeader *wh = (const CorpusHeader*)ctx->words_base;
+        if (wh->magic != WORDS_MAGIC) {
+            fprintf(stderr, "[whisper] bad words magic: 0x%08x (want 0x%08x)\n",
+                    wh->magic, WORDS_MAGIC);
+            munmap(ctx->words_base, ctx->words_file_size);
+            close(ctx->words_fd); free(ctx); return NULL;
+        }
+        if (wh->n_sources != corpus_hdr.n_sources
+         || wh->n_seqs    != corpus_hdr.n_seqs
+         || wh->total_tokens != corpus_hdr.total_tokens) {
+            fprintf(stderr,
+                    "[whisper] words/corpus mismatch: words(%u/%u/%llu) vs corpus(%u/%u/%llu)\n",
+                    wh->n_sources, wh->n_seqs, (unsigned long long)wh->total_tokens,
+                    corpus_hdr.n_sources, corpus_hdr.n_seqs,
+                    (unsigned long long)corpus_hdr.total_tokens);
+            munmap(ctx->words_base, ctx->words_file_size);
+            close(ctx->words_fd); free(ctx); return NULL;
+        }
+        ctx->corpus_n_seqs = wh->n_seqs;
+        fprintf(stderr, "[whisper] corpus_words.bin: %u sources, %u seqs, %llu tokens\n",
+                wh->n_sources, wh->n_seqs, (unsigned long long)wh->total_tokens);
+    }
+
+    // --- mmap whisper_graph.bin ---
+    ctx->fd = open(graph_path, O_RDONLY);
+    if (ctx->fd < 0) {
+        fprintf(stderr, "[whisper] open(%s): %s\n", graph_path, strerror(errno));
+        munmap(ctx->words_base, ctx->words_file_size);
+        close(ctx->words_fd); free(ctx); return NULL;
+    }
+    struct stat gs;
+    if (fstat(ctx->fd, &gs) != 0) {
+        fprintf(stderr, "[whisper] fstat graph: %s\n", strerror(errno));
+        close(ctx->fd); munmap(ctx->words_base, ctx->words_file_size);
+        close(ctx->words_fd); free(ctx); return NULL;
+    }
+    ctx->file_size = (size_t)gs.st_size;
+    ctx->base = mmap(NULL, ctx->file_size, PROT_READ, MAP_PRIVATE, ctx->fd, 0);
+    if (ctx->base == MAP_FAILED) {
+        fprintf(stderr, "[whisper] mmap graph: %s\n", strerror(errno));
+        close(ctx->fd); munmap(ctx->words_base, ctx->words_file_size);
+        close(ctx->words_fd); free(ctx); return NULL;
+    }
+    {
+        const uint32_t *ghdr = (const uint32_t*)ctx->base;
+        if (ghdr[0] != GRAPH_MAGIC) {
+            fprintf(stderr, "[whisper] bad graph magic: 0x%08x (want 0x%08x)\n",
+                    ghdr[0], GRAPH_MAGIC);
+            munmap(ctx->base, ctx->file_size); close(ctx->fd);
+            munmap(ctx->words_base, ctx->words_file_size); close(ctx->words_fd);
+            free(ctx); return NULL;
+        }
+        ctx->n_nodes = (int)ghdr[2];
+        fprintf(stderr, "[whisper] whisper_graph.bin: %d nodes, %.1f MB\n",
+                ctx->n_nodes, (double)ctx->file_size / (1024.0 * 1024.0));
+    }
+
+    // --- mmap variant_lookup.bin (optional) ---
+    if (lookup_path) {
+        ctx->lookup_fd = open(lookup_path, O_RDONLY);
+        if (ctx->lookup_fd < 0) {
+            fprintf(stderr, "[whisper] open(%s): %s (variant lookup disabled)\n",
+                    lookup_path, strerror(errno));
+        } else {
+            struct stat ls;
+            if (fstat(ctx->lookup_fd, &ls) != 0) {
+                fprintf(stderr, "[whisper] fstat lookup: %s (variant lookup disabled)\n",
+                        strerror(errno));
+                close(ctx->lookup_fd); ctx->lookup_fd = -1;
+            } else {
+                ctx->lookup_file_size = (size_t)ls.st_size;
+                ctx->lookup_base = mmap(NULL, ctx->lookup_file_size, PROT_READ,
+                                        MAP_PRIVATE, ctx->lookup_fd, 0);
+                if (ctx->lookup_base == MAP_FAILED) {
+                    fprintf(stderr, "[whisper] mmap lookup: %s (variant lookup disabled)\n",
+                            strerror(errno));
+                    ctx->lookup_base = NULL;
+                    close(ctx->lookup_fd); ctx->lookup_fd = -1;
+                } else {
+                    const uint32_t *lhdr = (const uint32_t*)ctx->lookup_base;
+                    if (lhdr[0] != LOOKUP_MAGIC) {
+                        fprintf(stderr,
+                                "[whisper] bad lookup magic: 0x%08x (want 0x%08x, variant lookup disabled)\n",
+                                lhdr[0], LOOKUP_MAGIC);
+                        munmap(ctx->lookup_base, ctx->lookup_file_size);
+                        ctx->lookup_base = NULL;
+                        close(ctx->lookup_fd); ctx->lookup_fd = -1;
+                    } else {
+                        ctx->lookup_n_lemmas = lhdr[1];
+                        ctx->lookup_k        = lhdr[2];
+                        ctx->lookup_table    = (const uint8_t*)
+                            ((const char*)ctx->lookup_base + 16);
+                        fprintf(stderr,
+                                "[whisper] variant_lookup.bin: %u lemmas, K=%u, %.1f MB\n",
+                                ctx->lookup_n_lemmas, ctx->lookup_k,
+                                (double)ctx->lookup_file_size / (1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
+    }
+
+    return ctx;
+}
+
+static const int32_t *whisper_get_node_ids(const WhisperCtx *ctx,
+                                           int seq_idx, int seq_len) {
+    // corpus_words.bin: header(32) + seq_table(n_seqs × 16) → data section
+    const CorpusHeader *wh = (const CorpusHeader*)ctx->words_base;
+    const CorpusSeq *seq_tbl = (const CorpusSeq*)
+        ((const char*)ctx->words_base + sizeof(CorpusHeader)
+         + (size_t)wh->n_sources * sizeof(CorpusSource));
+    (void)seq_len;
+    uint64_t off = seq_tbl[seq_idx].byte_offset;
+    return (const int32_t*)((const char*)ctx->words_base + off);
+}
+
+static const GraphNode *whisper_get_node(const WhisperCtx *ctx, int node_id) {
+    if (node_id < 0 || node_id >= ctx->n_nodes) return NULL;
+    const GraphNode *nodes = (const GraphNode*)
+        ((const char*)ctx->base + GRAPH_HEADER_SIZE);
+    return &nodes[node_id];
+}
+
+static void whisper_free(WhisperCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->base) munmap(ctx->base, ctx->file_size);
+    if (ctx->fd >= 0) close(ctx->fd);
+    if (ctx->words_base) munmap(ctx->words_base, ctx->words_file_size);
+    if (ctx->words_fd >= 0) close(ctx->words_fd);
+    if (ctx->lookup_base) munmap(ctx->lookup_base, ctx->lookup_file_size);
+    if (ctx->lookup_fd >= 0) close(ctx->lookup_fd);
+    free(ctx);
+}
+
 // ----------------------------------------------------------------------------
 // Signal handler: SIGTERM / SIGINT / SIGHUP set a flag; the next
 // /bert/token_layer hook detects it, saves a final ckpt, and exits cleanly.
@@ -796,6 +1060,13 @@ static void hook_check_ckpt(int seq_idx, int layer_idx, int q_pos_done,
 }
 
 #endif // INSTALLATION_MODE
+
+// WhisperCtx is only fully defined inside INSTALLATION_MODE above.
+// Provide an opaque forward declaration so forward_from() can accept a pointer
+// in non-installation builds (where wctx is always NULL and never dereferenced).
+#ifndef INSTALLATION_MODE
+typedef struct WhisperCtx WhisperCtx;
+#endif
 
 // ----------------------------------------------------------------------------
 // Memory management
@@ -1122,7 +1393,9 @@ static inline void softmax_emit(float* x, int size,
 float* forward_from(Model* model, int* tokens, int n_tokens, int seq_idx,
                     int start_layer, int start_q_pos,
                     const float* resume_x, const float* resume_q,
-                    const float* resume_k, const float* resume_v) {
+                    const float* resume_k, const float* resume_v,
+                    const int32_t *wctx_node_ids,
+                    const WhisperCtx *wctx) {
     (void)seq_idx;  // unused outside INSTALLATION_MODE
     Config* p = &model->config;
     Weights* w = &model->weights;
@@ -1291,7 +1564,20 @@ layer_loop:
                 softmax_emit(att_row, n_tokens, (uint8_t)l, (uint8_t)h, (uint16_t)q_pos);
                 // A-2: post-softmax attention weights for trigger logic
                 for (int k_pos = 0; k_pos < n_tokens; k_pos++) {
-                    osc_att_w(l, h, q_pos, k_pos, att_row[k_pos]);
+                    float aw = att_row[k_pos];
+                    osc_att_w(l, h, q_pos, k_pos, aw);
+                    // Whisper hook: emit on every (layer, head, q_pos, k_pos)
+                    // where k_pos maps to a graph node. Consumer filters by
+                    // att_w threshold or head/layer selection as needed.
+                    if (wctx && wctx_node_ids) {
+                        int32_t nid = wctx_node_ids[k_pos];
+                        if (nid >= 0) {
+                            const GraphNode *gn = whisper_get_node(wctx, (int)nid);
+                            if (gn && gn->n_neighbors > 0) {
+                                osc_whisper(nid, gn, wctx);
+                            }
+                        }
+                    }
                 }
 #else
                 softmax(att_row, n_tokens);
@@ -1434,7 +1720,8 @@ float* forward(Model* model, int* tokens, int n_tokens) {
     return forward_from(model, tokens, n_tokens,
                         /*seq_idx=*/0,
                         /*start_layer=*/0, /*start_q_pos=*/0,
-                        NULL, NULL, NULL, NULL);
+                        NULL, NULL, NULL, NULL,
+                        NULL, NULL);
 }
 
 // ----------------------------------------------------------------------------
@@ -1455,6 +1742,9 @@ int main(int argc, char* argv[]) {
     char* corpus_path = NULL;
     const char* ckpt_path = NULL;
     const char* resume_path = NULL;
+    const char* whisper_map_path = NULL;
+    const char* whisper_graph_path = NULL;
+    const char* whisper_lookup_path = NULL;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
 
@@ -1467,6 +1757,9 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --checkpoint PATH: write checkpoints (atomic) at /bert/token_layer\n");
         fprintf(stderr, "  --checkpoint-every-minutes M: wallclock cadence (default 30)\n");
         fprintf(stderr, "  --resume PATH: load PATH and continue (requires --corpus)\n");
+        fprintf(stderr, "  --whisper-map PATH: corpus_words_v2.bin (requires --corpus + --whisper-graph)\n");
+        fprintf(stderr, "  --whisper-graph PATH: whisper_graph_v3.bin (requires --corpus + --whisper-map)\n");
+        fprintf(stderr, "  --whisper-lookup PATH: variant_lookup.bin (optional, requires --whisper-map)\n");
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
@@ -1488,6 +1781,12 @@ int main(int argc, char* argv[]) {
                 exit(EXIT_FAILURE);
             }
             ckpt_interval_ms = (long long)(m * 60000.0);
+        } else if (strcmp(argv[i], "--whisper-map") == 0 && i + 1 < argc) {
+            whisper_map_path = argv[++i];
+        } else if (strcmp(argv[i], "--whisper-graph") == 0 && i + 1 < argc) {
+            whisper_graph_path = argv[++i];
+        } else if (strcmp(argv[i], "--whisper-lookup") == 0 && i + 1 < argc) {
+            whisper_lookup_path = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             zmq_port = atoi(argv[++i]);
         } else if (argv[i][0] != '-') {
@@ -1507,6 +1806,18 @@ int main(int argc, char* argv[]) {
 #endif
     if (resume_path && !corpus_path) {
         fprintf(stderr, "Error: --resume requires --corpus.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (!!whisper_map_path != !!whisper_graph_path) {
+        fprintf(stderr, "Error: --whisper-map and --whisper-graph must be used together.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (whisper_map_path && !corpus_path) {
+        fprintf(stderr, "Error: --whisper-map/--whisper-graph require --corpus.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (whisper_lookup_path && !whisper_map_path) {
+        fprintf(stderr, "Error: --whisper-lookup requires --whisper-map and --whisper-graph.\n");
         exit(EXIT_FAILURE);
     }
 
@@ -1608,6 +1919,14 @@ int main(int argc, char* argv[]) {
                          ckpt_path, ckpt_interval_ms);
         free(seq_lens);
 
+        // Whisper graph integration
+        WhisperCtx *wctx = NULL;
+        if (whisper_map_path) {
+            wctx = whisper_load(corpus_path, whisper_map_path, whisper_graph_path,
+                                whisper_lookup_path);
+            if (!wctx) { exit(EXIT_FAILURE); }
+        }
+
         // Fully-done resume: ckpt indicates the last sequence already finished.
         if (start_seq_idx >= (int)hdr->n_seqs) {
             fprintf(stderr, "[main] ckpt indicates corpus complete; emitting /bert/done and exiting\n");
@@ -1616,6 +1935,7 @@ int main(int argc, char* argv[]) {
             hook_cleanup();
             free(resume_tokens); free(resume_x); free(resume_q);
             free(resume_k); free(resume_v);
+            if (wctx) whisper_free(wctx);
             munmap(base, fsize); close(fd); free_model(&model);
             return 0;
         }
@@ -1669,11 +1989,16 @@ int main(int argc, char* argv[]) {
                 // sequence_start was emitted before the crash; do not refire.
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
                                    start_layer, start_q_pos,
-                                   resume_x, resume_q, resume_k, resume_v);
+                                   resume_x, resume_q, resume_k, resume_v,
+                                   NULL, wctx);  // wctx_node_ids NULL on resume:
+                                                 // ckpt does not persist them
             } else {
+                const int32_t *wctx_node_ids = wctx
+                    ? whisper_get_node_ids(wctx, (int)i, (int)seq_len) : NULL;
                 osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
-                                   0, 0, NULL, NULL, NULL, NULL);
+                                   0, 0, NULL, NULL, NULL, NULL,
+                                   wctx_node_ids, wctx);
             }
             osc_sequence_end((int)i);
 

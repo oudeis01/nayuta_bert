@@ -351,6 +351,11 @@ typedef struct {
     long long whisper_debounce_ms;    // per-node cooldown in ms
     long long whisper_min_interval_ms; // global minimum interval between any two fires
     int64_t   whisper_last_any_ms;    // monotonic ms of last successful fire
+
+    // Rate limit & ZMQ bypass
+    unsigned long long rate_limit;    // 0 = unlimited; target ops/sec (e.g. 1092)
+    unsigned long long rate_start_ops; // op_count at init, for resume-safe pacing
+    int no_zmq;                       // 1 = skip ZMQ entirely (OSC-only mode)
 } HookCtx;
 
 static HookCtx g_hook;
@@ -406,22 +411,28 @@ static void hook_init_common(int zmq_port) {
     memset(&g_hook.msg, 0, sizeof(OpMsg));
     g_hook.msg.version = PROTOCOL_VERSION;
 
-    g_hook.zmq_ctx = zmq_ctx_new();
-    if (!g_hook.zmq_ctx) {
-        fprintf(stderr, "[hook] zmq_ctx_new failed\n"); exit(EXIT_FAILURE);
-    }
-    g_hook.zmq_push = zmq_socket(g_hook.zmq_ctx, ZMQ_PUSH);
-    if (!g_hook.zmq_push) {
-        fprintf(stderr, "[hook] zmq_socket failed\n"); exit(EXIT_FAILURE);
-    }
-    int hwm = ZMQ_HWM;
-    zmq_setsockopt(g_hook.zmq_push, ZMQ_SNDHWM, &hwm, sizeof(hwm));
-    char endpoint[64];
-    snprintf(endpoint, sizeof(endpoint), "tcp://*:%d", zmq_port);
-    if (zmq_bind(g_hook.zmq_push, endpoint) != 0) {
-        fprintf(stderr, "[hook] zmq_bind %s failed: %s\n",
-                endpoint, zmq_strerror(zmq_errno()));
-        exit(EXIT_FAILURE);
+    if (!g_hook.no_zmq) {
+        g_hook.zmq_ctx = zmq_ctx_new();
+        if (!g_hook.zmq_ctx) {
+            fprintf(stderr, "[hook] zmq_ctx_new failed\n"); exit(EXIT_FAILURE);
+        }
+        g_hook.zmq_push = zmq_socket(g_hook.zmq_ctx, ZMQ_PUSH);
+        if (!g_hook.zmq_push) {
+            fprintf(stderr, "[hook] zmq_socket failed\n"); exit(EXIT_FAILURE);
+        }
+        int hwm = ZMQ_HWM;
+        zmq_setsockopt(g_hook.zmq_push, ZMQ_SNDHWM, &hwm, sizeof(hwm));
+        char endpoint[64];
+        snprintf(endpoint, sizeof(endpoint), "tcp://*:%d", zmq_port);
+        if (zmq_bind(g_hook.zmq_push, endpoint) != 0) {
+            fprintf(stderr, "[hook] zmq_bind %s failed: %s\n",
+                    endpoint, zmq_strerror(zmq_errno()));
+            exit(EXIT_FAILURE);
+        }
+        fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
+                endpoint, hwm, PROTOCOL_VERSION);
+    } else {
+        fprintf(stderr, "[hook] ZeroMQ disabled (--no-zmq)\n");
     }
 
     const char *port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
@@ -429,12 +440,13 @@ static void hook_init_common(int zmq_port) {
     g_hook.osc_addr = lo_address_new(host, port);
 
     clock_gettime(CLOCK_MONOTONIC, &g_hook.start_time);
+    g_hook.rate_start_ops = g_hook.op_count;
 
     fprintf(stderr, "[hook] total ops: %llu (%.3fB)\n",
             g_hook.op_total, g_hook.op_total / 1e9);
-    fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
-            endpoint, hwm, PROTOCOL_VERSION);
     fprintf(stderr, "[hook] OSC target: %s:%s\n", host, port);
+    if (g_hook.rate_limit > 0)
+        fprintf(stderr, "[hook] rate limit: %llu ops/sec\n", g_hook.rate_limit);
 }
 
 // Single-sequence dev/test mode (legacy single-token-file invocation).
@@ -498,7 +510,7 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     }
 }
 
-// Flush current OpMsg batch over ZeroMQ PUSH (blocks if HWM reached).
+// Flush current OpMsg batch over ZeroMQ PUSH and enforce rate limit.
 static void hook_flush_batch(void) {
     if (g_hook.batch_idx == 0) return;
     g_hook.msg.base_op_count = g_hook.op_count - g_hook.batch_idx;
@@ -510,8 +522,30 @@ static void hook_flush_batch(void) {
     // reached, instead of blocking indefinitely.  Safe for SC-only testing
     // without a ZMQ graphics consumer; dropped batches are acceptable because
     // structural state is carried by OSC events, not ZMQ OpRecs.
-    zmq_send(g_hook.zmq_push, &g_hook.msg, bytes, ZMQ_DONTWAIT);
+    if (!g_hook.no_zmq)
+        zmq_send(g_hook.zmq_push, &g_hook.msg, bytes, ZMQ_DONTWAIT);
     g_hook.batch_idx = 0;
+
+    // Rate limiter: sleep until we're on pace with the target ops/sec.
+    // Uses start_time + rate_start_ops so resume mode starts from a clean
+    // relative clock, not from op_count=0.
+    if (g_hook.rate_limit > 0) {
+        unsigned long long ops_done = g_hook.op_count - g_hook.rate_start_ops;
+        double target_elapsed = (double)ops_done / (double)g_hook.rate_limit;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double actual_elapsed = (now.tv_sec  - g_hook.start_time.tv_sec)
+                              + (now.tv_nsec - g_hook.start_time.tv_nsec) * 1e-9;
+        double sleep_sec = target_elapsed - actual_elapsed;
+        if (sleep_sec > 0.001) {
+            struct timespec ts;
+            ts.tv_sec  = (time_t)sleep_sec;
+            ts.tv_nsec = (long)((sleep_sec - (double)ts.tv_sec) * 1e9);
+            nanosleep(&ts, NULL);
+            // SIGINT interrupts nanosleep — check here so Ctrl+C exits promptly.
+            if (g_hook.shutdown_requested) exit(EXIT_SUCCESS);
+        }
+    }
 }
 
 void hook_cleanup(void) {
@@ -522,8 +556,10 @@ void hook_cleanup(void) {
                 g_hook.op_count, g_hook.op_total,
                 (long long)g_hook.op_count - (long long)g_hook.op_total);
     }
-    zmq_close(g_hook.zmq_push);
-    zmq_ctx_destroy(g_hook.zmq_ctx);
+    if (!g_hook.no_zmq) {
+        zmq_close(g_hook.zmq_push);
+        zmq_ctx_destroy(g_hook.zmq_ctx);
+    }
     lo_address_free(g_hook.osc_addr);
 }
 
@@ -1804,6 +1840,8 @@ int main(int argc, char* argv[]) {
     const char *osc_host = OSC_DEFAULT_HOST;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
+    int no_zmq = 0;
+    unsigned long long rate_limit = 0;
 
     if (argc < 2) {
         fprintf(stderr,
@@ -1824,6 +1862,8 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --osc-port PORT: SuperCollider OSC UDP port (default %s)\n", OSC_DEFAULT_PORT);
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
+        fprintf(stderr, "  --no-zmq: disable ZMQ entirely (OSC-only mode, e.g. for SC testing)\n");
+        fprintf(stderr, "  --rate-limit N: throttle to N ops/sec (0 = unlimited; installation uses 1092)\n");
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
         exit(EXIT_FAILURE);
     }
@@ -1873,6 +1913,12 @@ int main(int argc, char* argv[]) {
             osc_port = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             zmq_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-zmq") == 0) {
+            no_zmq = 1;
+        } else if (strcmp(argv[i], "--rate-limit") == 0 && i + 1 < argc) {
+            long long rl = atoll(argv[++i]);
+            if (rl < 0) { fprintf(stderr, "Error: --rate-limit must be >= 0\n"); exit(EXIT_FAILURE); }
+            rate_limit = (unsigned long long)rl;
         } else if (argv[i][0] != '-') {
             tokens_path = argv[i];
         }
@@ -1997,6 +2043,8 @@ int main(int argc, char* argv[]) {
 
         g_hook.osc_host = osc_host;
         g_hook.osc_port = osc_port;
+        g_hook.no_zmq = no_zmq;
+        g_hook.rate_limit = rate_limit;
         hook_init_corpus(seq_lens, (int)hdr->n_seqs,
                          p->dim, p->hidden_dim, p->n_layers, p->n_heads,
                          zmq_port,
@@ -2152,6 +2200,9 @@ int main(int argc, char* argv[]) {
 
 #ifdef INSTALLATION_MODE
     g_hook.osc_port = osc_port;
+    g_hook.osc_host = osc_host;
+    g_hook.no_zmq = no_zmq;
+    g_hook.rate_limit = rate_limit;
     hook_init(n_tokens, p->dim, p->hidden_dim, p->n_layers, p->n_heads,
               zmq_port);
     osc_sequence_start(0, 0, n_tokens);

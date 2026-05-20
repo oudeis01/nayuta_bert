@@ -143,6 +143,8 @@ typedef struct {
 //   /bert/done           <op_count:int64>                                                       Axis 5 (corpus complete)
 //   /bert/clock          <op_count:int64> <elapsed:float> <progress:float>
 
+#define OSC_DEFAULT_PORT "57120"
+
 #ifdef INSTALLATION_MODE
 
 #include <zmq.h>
@@ -159,7 +161,6 @@ typedef struct {
 
 #define ZMQ_HWM 3000
 #define ZMQ_DEFAULT_PORT 5555
-#define OSC_DEFAULT_PORT "57120"
 #define BATCH_SIZE 128
 #define PROTOCOL_VERSION 2
 #define CLOCK_INTERVAL 1092  // emit clock ~every 1092 ops (= 1 per second at design pace)
@@ -217,6 +218,7 @@ typedef struct {
     uint32_t lookup_n_lemmas;
     uint32_t lookup_k;
     const uint8_t *lookup_table;  // [n_lemmas][lookup_k], NO_VARIANT=255
+    int64_t *last_fired_ms;       // [n_nodes], monotonic ms; 0 = never fired
 } WhisperCtx;
 
 typedef struct __attribute__((packed)) {
@@ -326,6 +328,7 @@ typedef struct {
     void *zmq_ctx;
     void *zmq_push;
     lo_address osc_addr;
+    const char *osc_port;           // OSC UDP port string (default "57120")
     OpMsg msg;
     int batch_idx;
 
@@ -340,6 +343,12 @@ typedef struct {
     uint32_t corpus_n_sources;
     uint32_t corpus_n_seqs;
     uint64_t corpus_total_tokens;
+
+    // Whisper trigger gating (0 = disabled = current behaviour)
+    float     whisper_threshold;      // att_w minimum to fire
+    long long whisper_debounce_ms;    // per-node cooldown in ms
+    long long whisper_min_interval_ms; // global minimum interval between any two fires
+    int64_t   whisper_last_any_ms;    // monotonic ms of last successful fire
 } HookCtx;
 
 static HookCtx g_hook;
@@ -413,7 +422,8 @@ static void hook_init_common(int zmq_port) {
         exit(EXIT_FAILURE);
     }
 
-    g_hook.osc_addr = lo_address_new("localhost", OSC_DEFAULT_PORT);
+    const char *port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
+    g_hook.osc_addr = lo_address_new("localhost", port);
 
     clock_gettime(CLOCK_MONOTONIC, &g_hook.start_time);
 
@@ -421,7 +431,7 @@ static void hook_init_common(int zmq_port) {
             g_hook.op_total, g_hook.op_total / 1e9);
     fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
             endpoint, hwm, PROTOCOL_VERSION);
-    fprintf(stderr, "[hook] OSC target: localhost:%s\n", OSC_DEFAULT_PORT);
+    fprintf(stderr, "[hook] OSC target: localhost:%s\n", port);
 }
 
 // Single-sequence dev/test mode (legacy single-token-file invocation).
@@ -493,7 +503,11 @@ static void hook_flush_batch(void) {
     g_hook.msg.version = PROTOCOL_VERSION;
     g_hook.msg.reserved = 0;
     size_t bytes = 16 + (size_t)g_hook.batch_idx * sizeof(OpRec);
-    zmq_send(g_hook.zmq_push, &g_hook.msg, bytes, 0);
+    // ZMQ_DONTWAIT: skip send when no PULL consumer is connected or HWM is
+    // reached, instead of blocking indefinitely.  Safe for SC-only testing
+    // without a ZMQ graphics consumer; dropped batches are acceptable because
+    // structural state is carried by OSC events, not ZMQ OpRecs.
+    zmq_send(g_hook.zmq_push, &g_hook.msg, bytes, ZMQ_DONTWAIT);
     g_hook.batch_idx = 0;
 }
 
@@ -749,6 +763,10 @@ static WhisperCtx *whisper_load(const char *corpus_path,
                 ctx->n_nodes, (double)ctx->file_size / (1024.0 * 1024.0));
     }
 
+    ctx->last_fired_ms = (int64_t*)calloc((size_t)ctx->n_nodes, sizeof(int64_t));
+    if (!ctx->last_fired_ms)
+        fprintf(stderr, "[whisper] last_fired_ms alloc failed; debounce disabled\n");
+
     // --- mmap variant_lookup.bin (optional) ---
     if (lookup_path) {
         ctx->lookup_fd = open(lookup_path, O_RDONLY);
@@ -824,6 +842,7 @@ static void whisper_free(WhisperCtx *ctx) {
     if (ctx->words_fd >= 0) close(ctx->words_fd);
     if (ctx->lookup_base) munmap(ctx->lookup_base, ctx->lookup_file_size);
     if (ctx->lookup_fd >= 0) close(ctx->lookup_fd);
+    free(ctx->last_fired_ms);
     free(ctx);
 }
 
@@ -1569,12 +1588,42 @@ layer_loop:
                     // Whisper hook: emit on every (layer, head, q_pos, k_pos)
                     // where k_pos maps to a graph node. Consumer filters by
                     // att_w threshold or head/layer selection as needed.
-                    if (wctx && wctx_node_ids) {
+                    if (wctx && wctx_node_ids
+                            && (g_hook.whisper_threshold <= 0.0f
+                                || aw >= g_hook.whisper_threshold)) {
                         int32_t nid = wctx_node_ids[k_pos];
                         if (nid >= 0) {
                             const GraphNode *gn = whisper_get_node(wctx, (int)nid);
                             if (gn && gn->n_neighbors > 0) {
-                                osc_whisper(nid, gn, wctx);
+                                int fire = 1;
+                                int64_t now_ms = 0;
+                                int need_time = (g_hook.whisper_debounce_ms > 0
+                                                    && wctx->last_fired_ms)
+                                             || g_hook.whisper_min_interval_ms > 0;
+                                if (need_time) {
+                                    struct timespec _now;
+                                    clock_gettime(CLOCK_MONOTONIC, &_now);
+                                    now_ms = (int64_t)_now.tv_sec * 1000
+                                           + _now.tv_nsec / 1000000;
+                                }
+                                // per-node debounce
+                                if (fire && g_hook.whisper_debounce_ms > 0
+                                        && wctx->last_fired_ms) {
+                                    int64_t *last = &wctx->last_fired_ms[(uint32_t)nid];
+                                    if (now_ms - *last < g_hook.whisper_debounce_ms)
+                                        fire = 0;
+                                    else
+                                        *last = now_ms;
+                                }
+                                // global min-interval (pacing)
+                                if (fire && g_hook.whisper_min_interval_ms > 0) {
+                                    if (now_ms - g_hook.whisper_last_any_ms
+                                            < g_hook.whisper_min_interval_ms)
+                                        fire = 0;
+                                    else
+                                        g_hook.whisper_last_any_ms = now_ms;
+                                }
+                                if (fire) osc_whisper(nid, gn, wctx);
                             }
                         }
                     }
@@ -1745,6 +1794,10 @@ int main(int argc, char* argv[]) {
     const char* whisper_map_path = NULL;
     const char* whisper_graph_path = NULL;
     const char* whisper_lookup_path = NULL;
+    float whisper_threshold = 0.0f;
+    long long whisper_debounce_ms = 0LL;
+    long long whisper_min_interval_ms = 0LL;
+    const char *osc_port = OSC_DEFAULT_PORT;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
 
@@ -1760,6 +1813,10 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --whisper-map PATH: corpus_words_v2.bin (requires --corpus + --whisper-graph)\n");
         fprintf(stderr, "  --whisper-graph PATH: whisper_graph_v3.bin (requires --corpus + --whisper-map)\n");
         fprintf(stderr, "  --whisper-lookup PATH: variant_lookup.bin (optional, requires --whisper-map)\n");
+        fprintf(stderr, "  --whisper-threshold F: min att_w to fire /bert/whisper (default 0 = fire always)\n");
+        fprintf(stderr, "  --whisper-debounce-ms N: per-node cooldown in ms (default 0 = no cooldown)\n");
+        fprintf(stderr, "  --whisper-min-interval-ms N: global minimum ms between any two fires (default 0 = no limit)\n");
+        fprintf(stderr, "  --osc-port PORT: SuperCollider OSC UDP port (default %s)\n", OSC_DEFAULT_PORT);
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
@@ -1787,6 +1844,26 @@ int main(int argc, char* argv[]) {
             whisper_graph_path = argv[++i];
         } else if (strcmp(argv[i], "--whisper-lookup") == 0 && i + 1 < argc) {
             whisper_lookup_path = argv[++i];
+        } else if (strcmp(argv[i], "--whisper-threshold") == 0 && i + 1 < argc) {
+            whisper_threshold = (float)atof(argv[++i]);
+            if (whisper_threshold < 0.0f || whisper_threshold > 1.0f) {
+                fprintf(stderr, "Error: --whisper-threshold must be in [0, 1]\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--whisper-debounce-ms") == 0 && i + 1 < argc) {
+            whisper_debounce_ms = atoll(argv[++i]);
+            if (whisper_debounce_ms < 0) {
+                fprintf(stderr, "Error: --whisper-debounce-ms must be >= 0\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--whisper-min-interval-ms") == 0 && i + 1 < argc) {
+            whisper_min_interval_ms = atoll(argv[++i]);
+            if (whisper_min_interval_ms < 0) {
+                fprintf(stderr, "Error: --whisper-min-interval-ms must be >= 0\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--osc-port") == 0 && i + 1 < argc) {
+            osc_port = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             zmq_port = atoi(argv[++i]);
         } else if (argv[i][0] != '-') {
@@ -1911,6 +1988,7 @@ int main(int argc, char* argv[]) {
 
         install_signal_handlers();
 
+        g_hook.osc_port = osc_port;
         hook_init_corpus(seq_lens, (int)hdr->n_seqs,
                          p->dim, p->hidden_dim, p->n_layers, p->n_heads,
                          zmq_port,
@@ -1925,6 +2003,16 @@ int main(int argc, char* argv[]) {
             wctx = whisper_load(corpus_path, whisper_map_path, whisper_graph_path,
                                 whisper_lookup_path);
             if (!wctx) { exit(EXIT_FAILURE); }
+            g_hook.whisper_threshold        = whisper_threshold;
+            g_hook.whisper_debounce_ms      = whisper_debounce_ms;
+            g_hook.whisper_min_interval_ms  = whisper_min_interval_ms;
+            if (whisper_threshold > 0.0f || whisper_debounce_ms > 0
+                    || whisper_min_interval_ms > 0)
+                fprintf(stderr,
+                        "[whisper] gating: threshold=%.3f debounce=%lld ms"
+                        " min-interval=%lld ms\n",
+                        whisper_threshold, whisper_debounce_ms,
+                        whisper_min_interval_ms);
         }
 
         // Fully-done resume: ckpt indicates the last sequence already finished.
@@ -2055,6 +2143,7 @@ int main(int argc, char* argv[]) {
     fprintf(stderr, "  n_tokens=%d\n", n_tokens);
 
 #ifdef INSTALLATION_MODE
+    g_hook.osc_port = osc_port;
     hook_init(n_tokens, p->dim, p->hidden_dim, p->n_layers, p->n_heads,
               zmq_port);
     osc_sequence_start(0, 0, n_tokens);

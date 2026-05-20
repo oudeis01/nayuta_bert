@@ -319,6 +319,8 @@ typedef struct __attribute__((packed)) {
     OpRec    records[BATCH_SIZE];
 } OpMsg;                    // header 16 B + 128*24 = 3088 bytes max
 
+#define MAX_OSC_TARGETS 8
+
 typedef struct {
     unsigned long long op_count;
     unsigned long long op_total;
@@ -328,9 +330,10 @@ typedef struct {
     unsigned long long next_clock;
     void *zmq_ctx;
     void *zmq_push;
-    lo_address osc_addr;
+    lo_address osc_addrs[MAX_OSC_TARGETS];
+    const char *osc_hosts[MAX_OSC_TARGETS];
+    int n_osc_targets;
     const char *osc_port;           // OSC UDP port string (default "57120")
-    const char *osc_host;           // OSC UDP host (default "localhost", use "255.255.255.255" for broadcast)
     OpMsg msg;
     int batch_idx;
 
@@ -416,7 +419,7 @@ static void hook_init_common(int zmq_port) {
         if (!g_hook.zmq_ctx) {
             fprintf(stderr, "[hook] zmq_ctx_new failed\n"); exit(EXIT_FAILURE);
         }
-        g_hook.zmq_push = zmq_socket(g_hook.zmq_ctx, ZMQ_PUSH);
+        g_hook.zmq_push = zmq_socket(g_hook.zmq_ctx, ZMQ_PUB);
         if (!g_hook.zmq_push) {
             fprintf(stderr, "[hook] zmq_socket failed\n"); exit(EXIT_FAILURE);
         }
@@ -429,22 +432,23 @@ static void hook_init_common(int zmq_port) {
                     endpoint, zmq_strerror(zmq_errno()));
             exit(EXIT_FAILURE);
         }
-        fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
+        fprintf(stderr, "[hook] ZeroMQ PUB bound to %s (HWM=%d, protocol v%d)\n",
                 endpoint, hwm, PROTOCOL_VERSION);
     } else {
         fprintf(stderr, "[hook] ZeroMQ disabled (--no-zmq)\n");
     }
 
     const char *port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
-    const char *host = g_hook.osc_host ? g_hook.osc_host : OSC_DEFAULT_HOST;
-    g_hook.osc_addr = lo_address_new(host, port);
+    for (int i = 0; i < g_hook.n_osc_targets; i++) {
+        g_hook.osc_addrs[i] = lo_address_new(g_hook.osc_hosts[i], port);
+        fprintf(stderr, "[hook] OSC target %d: %s:%s\n", i, g_hook.osc_hosts[i], port);
+    }
 
     clock_gettime(CLOCK_MONOTONIC, &g_hook.start_time);
     g_hook.rate_start_ops = g_hook.op_count;
 
     fprintf(stderr, "[hook] total ops: %llu (%.3fB)\n",
             g_hook.op_total, g_hook.op_total / 1e9);
-    fprintf(stderr, "[hook] OSC target: %s:%s\n", host, port);
     if (g_hook.rate_limit > 0)
         fprintf(stderr, "[hook] rate limit: %llu ops/sec\n", g_hook.rate_limit);
 }
@@ -560,8 +564,20 @@ void hook_cleanup(void) {
         zmq_close(g_hook.zmq_push);
         zmq_ctx_destroy(g_hook.zmq_ctx);
     }
-    lo_address_free(g_hook.osc_addr);
+    for (int i = 0; i < g_hook.n_osc_targets; i++)
+        lo_address_free(g_hook.osc_addrs[i]);
 }
+
+// Multi-target OSC send helpers
+#define OSC_SEND(path, types, ...) do { \
+    for (int _oi = 0; _oi < g_hook.n_osc_targets; _oi++) \
+        lo_send(g_hook.osc_addrs[_oi], path, types, __VA_ARGS__); \
+} while(0)
+
+#define OSC_SEND_MSG(path, msg) do { \
+    for (int _oi = 0; _oi < g_hook.n_osc_targets; _oi++) \
+        lo_send_message(g_hook.osc_addrs[_oi], path, msg); \
+} while(0)
 
 // Emit periodic clock event (~1 per second of ops)
 static inline void hook_check_clock(void) {
@@ -571,7 +587,7 @@ static inline void hook_check_clock(void) {
     double elapsed = (now.tv_sec - g_hook.start_time.tv_sec)
         + (now.tv_nsec - g_hook.start_time.tv_nsec) / 1e9;
     double progress = (double)g_hook.op_count / (double)g_hook.op_total * 100.0;
-    lo_send(g_hook.osc_addr, "/bert/clock", "hff",
+    OSC_SEND( "/bert/clock", "hff",
             (int64_t)g_hook.op_count, (float)elapsed, (float)progress);
     g_hook.next_clock += CLOCK_INTERVAL;
 }
@@ -602,61 +618,61 @@ static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
 
 // OSC event senders
 static void osc_embed(int pos, int token_id) {
-    lo_send(g_hook.osc_addr, "/bert/embed", "iih",
+    OSC_SEND( "/bert/embed", "iih",
             pos, token_id, (int64_t)g_hook.op_count);
 }
 static void osc_qkv(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/qkv", "iih",
+    OSC_SEND( "/bert/qkv", "iih",
             layer, pos, (int64_t)g_hook.op_count);
 }
 static void osc_att(int layer, int head, int q_pos, int k_pos, float score) {
-    lo_send(g_hook.osc_addr, "/bert/att", "iiiif",
+    OSC_SEND( "/bert/att", "iiiif",
             layer, head, q_pos, k_pos, score);
 }
 static void osc_att_w(int layer, int head, int q_pos, int k_pos, float weight) {
-    lo_send(g_hook.osc_addr, "/bert/att_w", "iiiif",
+    OSC_SEND( "/bert/att_w", "iiiif",
             layer, head, q_pos, k_pos, weight);
 }
 // Axis 1: 1 token completes attention across all 12 heads (~12 min at N=512).
 static void osc_token_att(int layer, int q_pos) {
-    lo_send(g_hook.osc_addr, "/bert/token_att", "iih",
+    OSC_SEND( "/bert/token_att", "iih",
             layer, q_pos, (int64_t)g_hook.op_count);
 }
 static void osc_outproj(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/outproj", "iih",
+    OSC_SEND( "/bert/outproj", "iih",
             layer, pos, (int64_t)g_hook.op_count);
 }
 static void osc_ffn(int layer, int pos) {
-    lo_send(g_hook.osc_addr, "/bert/ffn", "iih",
+    OSC_SEND( "/bert/ffn", "iih",
             layer, pos, (int64_t)g_hook.op_count);
 }
 // Axis 2: 1 token completes a full transformer layer (~2 hr at N=512).
 static void osc_token_layer(int layer, int q_pos) {
-    lo_send(g_hook.osc_addr, "/bert/token_layer", "iih",
+    OSC_SEND( "/bert/token_layer", "iih",
             layer, q_pos, (int64_t)g_hook.op_count);
 }
 // Axis 3: full layer for all tokens (~43 days at N=512).
 static void osc_layer(int layer) {
-    lo_send(g_hook.osc_addr, "/bert/layer", "ih",
+    OSC_SEND( "/bert/layer", "ih",
             layer, (int64_t)g_hook.op_count);
 }
 static void osc_sequence_start(int seq_idx, int source_id, int n_tokens) {
-    lo_send(g_hook.osc_addr, "/bert/sequence_start", "iiih",
+    OSC_SEND( "/bert/sequence_start", "iiih",
             seq_idx, source_id, n_tokens, (int64_t)g_hook.op_count);
 }
 // Axis 4: one full sequence done (~1.4 yr at N=512).
 static void osc_sequence_end(int seq_idx) {
-    lo_send(g_hook.osc_addr, "/bert/sequence_end", "ih",
+    OSC_SEND( "/bert/sequence_end", "ih",
             seq_idx, (int64_t)g_hook.op_count);
 }
 // Axis 5: corpus pass complete.
 static void osc_done(void) {
-    lo_send(g_hook.osc_addr, "/bert/done", "h", (int64_t)g_hook.op_count);
+    OSC_SEND( "/bert/done", "h", (int64_t)g_hook.op_count);
 }
 // Resume: emitted once after a successful ckpt load, before any other event
 // from the resumed run. Lets consumers reset / suppress duplicate state.
 static void osc_resume(int seq_idx, int layer_idx, int next_q_pos) {
-    lo_send(g_hook.osc_addr, "/bert/resume", "iiih",
+    OSC_SEND( "/bert/resume", "iiih",
             seq_idx, layer_idx, next_q_pos, (int64_t)g_hook.op_count);
 }
 
@@ -672,7 +688,7 @@ static void osc_resume(int seq_idx, int layer_idx, int next_q_pos) {
 // triggered lemma as context (from variant_lookup.bin). 0 if lookup not loaded.
 static void osc_whisper(int32_t node_id, const GraphNode *gn,
                         const WhisperCtx *wctx) {
-    if (!g_hook.osc_addr) return;
+    if (g_hook.n_osc_targets == 0) return;
     const GraphNeighbor *nbrs = (const GraphNeighbor *)
         ((const char *)wctx->base + gn->neighbor_off);
     int n = (int)gn->n_neighbors;
@@ -698,7 +714,7 @@ static void osc_whisper(int32_t node_id, const GraphNode *gn,
         lo_message_add_int32(msg, (int32_t)var_idx);
         lo_message_add_float(msg, nbrs[i].dist);
     }
-    lo_send_message(g_hook.osc_addr, "/bert/whisper", msg);
+    OSC_SEND_MSG("/bert/whisper", msg);
     lo_message_free(msg);
 }
 
@@ -1837,7 +1853,8 @@ int main(int argc, char* argv[]) {
     long long whisper_debounce_ms = 0LL;
     long long whisper_min_interval_ms = 0LL;
     const char *osc_port = OSC_DEFAULT_PORT;
-    const char *osc_host = OSC_DEFAULT_HOST;
+    const char *osc_hosts_cli[MAX_OSC_TARGETS];
+    int n_osc_hosts = 0;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
     int no_zmq = 0;
@@ -1858,7 +1875,7 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --whisper-threshold F: min att_w to fire /bert/whisper (default 0 = fire always)\n");
         fprintf(stderr, "  --whisper-debounce-ms N: per-node cooldown in ms (default 0 = no cooldown)\n");
         fprintf(stderr, "  --whisper-min-interval-ms N: global minimum ms between any two fires (default 0 = no limit)\n");
-        fprintf(stderr, "  --osc-host HOST: OSC UDP target (default %s; use 255.255.255.255 for broadcast)\n", OSC_DEFAULT_HOST);
+        fprintf(stderr, "  --osc-host HOST: OSC UDP target (repeatable, max %d; default %s)\n", MAX_OSC_TARGETS, OSC_DEFAULT_HOST);
         fprintf(stderr, "  --osc-port PORT: SuperCollider OSC UDP port (default %s)\n", OSC_DEFAULT_PORT);
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
@@ -1908,7 +1925,9 @@ int main(int argc, char* argv[]) {
                 exit(EXIT_FAILURE);
             }
         } else if (strcmp(argv[i], "--osc-host") == 0 && i + 1 < argc) {
-            osc_host = argv[++i];
+            if (n_osc_hosts < MAX_OSC_TARGETS)
+                osc_hosts_cli[n_osc_hosts++] = argv[++i];
+            else { fprintf(stderr, "Warning: too many --osc-host (max %d)\n", MAX_OSC_TARGETS); ++i; }
         } else if (strcmp(argv[i], "--osc-port") == 0 && i + 1 < argc) {
             osc_port = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
@@ -2041,7 +2060,9 @@ int main(int argc, char* argv[]) {
 
         install_signal_handlers();
 
-        g_hook.osc_host = osc_host;
+        if (n_osc_hosts == 0) { osc_hosts_cli[0] = OSC_DEFAULT_HOST; n_osc_hosts = 1; }
+        g_hook.n_osc_targets = n_osc_hosts;
+        for (int i = 0; i < n_osc_hosts; i++) g_hook.osc_hosts[i] = osc_hosts_cli[i];
         g_hook.osc_port = osc_port;
         g_hook.no_zmq = no_zmq;
         g_hook.rate_limit = rate_limit;
@@ -2199,8 +2220,10 @@ int main(int argc, char* argv[]) {
     fprintf(stderr, "  n_tokens=%d\n", n_tokens);
 
 #ifdef INSTALLATION_MODE
+    if (n_osc_hosts == 0) { osc_hosts_cli[0] = OSC_DEFAULT_HOST; n_osc_hosts = 1; }
+    g_hook.n_osc_targets = n_osc_hosts;
+    for (int i = 0; i < n_osc_hosts; i++) g_hook.osc_hosts[i] = osc_hosts_cli[i];
     g_hook.osc_port = osc_port;
-    g_hook.osc_host = osc_host;
     g_hook.no_zmq = no_zmq;
     g_hook.rate_limit = rate_limit;
     hook_init(n_tokens, p->dim, p->hidden_dim, p->n_layers, p->n_heads,

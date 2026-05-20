@@ -144,6 +144,7 @@ typedef struct {
 //   /bert/clock          <op_count:int64> <elapsed:float> <progress:float>
 
 #define OSC_DEFAULT_PORT "57120"
+#define OSC_DEFAULT_HOST "localhost"
 
 #ifdef INSTALLATION_MODE
 
@@ -329,6 +330,7 @@ typedef struct {
     void *zmq_push;
     lo_address osc_addr;
     const char *osc_port;           // OSC UDP port string (default "57120")
+    const char *osc_host;           // OSC UDP host (default "localhost", use "255.255.255.255" for broadcast)
     OpMsg msg;
     int batch_idx;
 
@@ -423,7 +425,8 @@ static void hook_init_common(int zmq_port) {
     }
 
     const char *port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
-    g_hook.osc_addr = lo_address_new("localhost", port);
+    const char *host = g_hook.osc_host ? g_hook.osc_host : OSC_DEFAULT_HOST;
+    g_hook.osc_addr = lo_address_new(host, port);
 
     clock_gettime(CLOCK_MONOTONIC, &g_hook.start_time);
 
@@ -431,7 +434,7 @@ static void hook_init_common(int zmq_port) {
             g_hook.op_total, g_hook.op_total / 1e9);
     fprintf(stderr, "[hook] ZeroMQ PUSH bound to %s (HWM=%d, protocol v%d)\n",
             endpoint, hwm, PROTOCOL_VERSION);
-    fprintf(stderr, "[hook] OSC target: localhost:%s\n", port);
+    fprintf(stderr, "[hook] OSC target: %s:%s\n", host, port);
 }
 
 // Single-sequence dev/test mode (legacy single-token-file invocation).
@@ -1798,6 +1801,7 @@ int main(int argc, char* argv[]) {
     long long whisper_debounce_ms = 0LL;
     long long whisper_min_interval_ms = 0LL;
     const char *osc_port = OSC_DEFAULT_PORT;
+    const char *osc_host = OSC_DEFAULT_HOST;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
 
@@ -1816,6 +1820,7 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --whisper-threshold F: min att_w to fire /bert/whisper (default 0 = fire always)\n");
         fprintf(stderr, "  --whisper-debounce-ms N: per-node cooldown in ms (default 0 = no cooldown)\n");
         fprintf(stderr, "  --whisper-min-interval-ms N: global minimum ms between any two fires (default 0 = no limit)\n");
+        fprintf(stderr, "  --osc-host HOST: OSC UDP target (default %s; use 255.255.255.255 for broadcast)\n", OSC_DEFAULT_HOST);
         fprintf(stderr, "  --osc-port PORT: SuperCollider OSC UDP port (default %s)\n", OSC_DEFAULT_PORT);
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
@@ -1862,6 +1867,8 @@ int main(int argc, char* argv[]) {
                 fprintf(stderr, "Error: --whisper-min-interval-ms must be >= 0\n");
                 exit(EXIT_FAILURE);
             }
+        } else if (strcmp(argv[i], "--osc-host") == 0 && i + 1 < argc) {
+            osc_host = argv[++i];
         } else if (strcmp(argv[i], "--osc-port") == 0 && i + 1 < argc) {
             osc_port = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
@@ -1988,6 +1995,7 @@ int main(int argc, char* argv[]) {
 
         install_signal_handlers();
 
+        g_hook.osc_host = osc_host;
         g_hook.osc_port = osc_port;
         hook_init_corpus(seq_lens, (int)hdr->n_seqs,
                          p->dim, p->hidden_dim, p->n_layers, p->n_heads,

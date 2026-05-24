@@ -874,11 +874,10 @@ static WhisperCtx *whisper_load(const char *corpus_path,
 
 static const int32_t *whisper_get_node_ids(const WhisperCtx *ctx,
                                            int seq_idx, int seq_len) {
-    // corpus_words.bin: header(32) + seq_table(n_seqs × 16) → data section
-    const CorpusHeader *wh = (const CorpusHeader*)ctx->words_base;
+    // corpus_words_v2.bin layout: header(32) + seq_table(n_seqs × 16) + data
+    // No CorpusSource records — seq_table starts immediately after header.
     const CorpusSeq *seq_tbl = (const CorpusSeq*)
-        ((const char*)ctx->words_base + sizeof(CorpusHeader)
-         + (size_t)wh->n_sources * sizeof(CorpusSource));
+        ((const char*)ctx->words_base + sizeof(CorpusHeader));
     (void)seq_len;
     uint64_t off = seq_tbl[seq_idx].byte_offset;
     return (const int32_t*)((const char*)ctx->words_base + off);
@@ -1638,50 +1637,57 @@ layer_loop:
                 // softmax over all key positions (bidirectional)
 #ifdef INSTALLATION_MODE
                 softmax_emit(att_row, n_tokens, (uint8_t)l, (uint8_t)h, (uint16_t)q_pos);
-                // A-2: post-softmax attention weights for trigger logic
-                for (int k_pos = 0; k_pos < n_tokens; k_pos++) {
-                    float aw = att_row[k_pos];
-                    osc_att_w(l, h, q_pos, k_pos, aw);
-                    // Whisper hook: emit on every (layer, head, q_pos, k_pos)
-                    // where k_pos maps to a graph node. Consumer filters by
-                    // att_w threshold or head/layer selection as needed.
-                    if (wctx && wctx_node_ids
-                            && (g_hook.whisper_threshold <= 0.0f
-                                || aw >= g_hook.whisper_threshold)) {
-                        int32_t nid = wctx_node_ids[k_pos];
-                        if (nid >= 0) {
+                // A-2: post-softmax attention weights — emit all for visualization
+                for (int k_pos = 0; k_pos < n_tokens; k_pos++)
+                    osc_att_w(l, h, q_pos, k_pos, att_row[k_pos]);
+
+                // A-3: whisper trigger — reservoir sampling over eligible k_pos.
+                // Selects uniformly at random among all candidates in this row,
+                // so no single token position monopolises the trigger slot.
+                if (wctx && wctx_node_ids) {
+                    int64_t now_ms_w = 0;
+                    int need_time_w = (g_hook.whisper_debounce_ms > 0
+                                          && wctx->last_fired_ms)
+                                   || g_hook.whisper_min_interval_ms > 0;
+                    if (need_time_w) {
+                        struct timespec _ts;
+                        clock_gettime(CLOCK_MONOTONIC, &_ts);
+                        now_ms_w = (int64_t)_ts.tv_sec * 1000
+                                 + _ts.tv_nsec / 1000000;
+                    }
+                    // Gate on global min-interval before scanning candidates
+                    if (g_hook.whisper_min_interval_ms <= 0
+                            || now_ms_w - g_hook.whisper_last_any_ms
+                               >= g_hook.whisper_min_interval_ms) {
+                        // Knuth Algorithm R: pick one uniformly from the stream
+                        int32_t sel_nid = -1;
+                        const GraphNode *sel_gn = NULL;
+                        int n_elig = 0;
+                        for (int k_pos = 0; k_pos < n_tokens; k_pos++) {
+                            float aw = att_row[k_pos];
+                            if (g_hook.whisper_threshold > 0.0f
+                                    && aw < g_hook.whisper_threshold) continue;
+                            int32_t nid = wctx_node_ids[k_pos];
+                            if (nid < 0) continue;
                             const GraphNode *gn = whisper_get_node(wctx, (int)nid);
-                            if (gn && gn->n_neighbors > 0) {
-                                int fire = 1;
-                                int64_t now_ms = 0;
-                                int need_time = (g_hook.whisper_debounce_ms > 0
-                                                    && wctx->last_fired_ms)
-                                             || g_hook.whisper_min_interval_ms > 0;
-                                if (need_time) {
-                                    struct timespec _now;
-                                    clock_gettime(CLOCK_MONOTONIC, &_now);
-                                    now_ms = (int64_t)_now.tv_sec * 1000
-                                           + _now.tv_nsec / 1000000;
-                                }
-                                // per-node debounce
-                                if (fire && g_hook.whisper_debounce_ms > 0
-                                        && wctx->last_fired_ms) {
-                                    int64_t *last = &wctx->last_fired_ms[(uint32_t)nid];
-                                    if (now_ms - *last < g_hook.whisper_debounce_ms)
-                                        fire = 0;
-                                    else
-                                        *last = now_ms;
-                                }
-                                // global min-interval (pacing)
-                                if (fire && g_hook.whisper_min_interval_ms > 0) {
-                                    if (now_ms - g_hook.whisper_last_any_ms
-                                            < g_hook.whisper_min_interval_ms)
-                                        fire = 0;
-                                    else
-                                        g_hook.whisper_last_any_ms = now_ms;
-                                }
-                                if (fire) osc_whisper(nid, gn, wctx);
+                            if (!gn || gn->n_neighbors == 0) continue;
+                            if (g_hook.whisper_debounce_ms > 0
+                                    && wctx->last_fired_ms
+                                    && now_ms_w - wctx->last_fired_ms[(uint32_t)nid]
+                                       < g_hook.whisper_debounce_ms) continue;
+                            // Reservoir: replace current selection with prob 1/n_elig
+                            n_elig++;
+                            if ((rand() % n_elig) == 0) {
+                                sel_nid = nid;
+                                sel_gn  = gn;
                             }
+                        }
+                        if (sel_nid >= 0) {
+                            if (g_hook.whisper_debounce_ms > 0 && wctx->last_fired_ms)
+                                wctx->last_fired_ms[(uint32_t)sel_nid] = now_ms_w;
+                            if (g_hook.whisper_min_interval_ms > 0)
+                                g_hook.whisper_last_any_ms = now_ms_w;
+                            osc_whisper(sel_nid, sel_gn, wctx);
                         }
                     }
                 }
@@ -1843,6 +1849,7 @@ long time_in_ms(void) {
 // Main
 
 int main(int argc, char* argv[]) {
+    srand((unsigned)time(NULL));
     char* checkpoint_path = NULL;
     char* tokens_path = NULL;
     char* corpus_path = NULL;

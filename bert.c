@@ -141,7 +141,7 @@ typedef struct {
 //   /bert/sequence_start <seq_idx:int32> <source_id:int32> <n_tokens:int32> <op_count:int64>
 //   /bert/sequence_end   <seq_idx:int32> <op_count:int64>                                       Axis 4 (~1.4 yr, N=512)
 //   /bert/done           <op_count:int64>                                                       Axis 5 (corpus complete)
-//   /bert/clock          <op_count:int64> <elapsed:float> <progress:float>
+//   /bert/clock          <op_count:int64> <elapsed:double> <progress:double>
 
 #define OSC_DEFAULT_PORT "57120"
 #define OSC_DEFAULT_HOST "localhost"
@@ -332,6 +332,7 @@ typedef struct {
     void *zmq_push;
     lo_address osc_addrs[MAX_OSC_TARGETS];
     const char *osc_hosts[MAX_OSC_TARGETS];
+    const char *osc_ports[MAX_OSC_TARGETS]; // per-target port; NULL = use osc_port default
     int n_osc_targets;
     const char *osc_port;           // OSC UDP port string (default "57120")
     OpMsg msg;
@@ -438,8 +439,9 @@ static void hook_init_common(int zmq_port) {
         fprintf(stderr, "[hook] ZeroMQ disabled (--no-zmq)\n");
     }
 
-    const char *port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
+    const char *default_port = g_hook.osc_port ? g_hook.osc_port : OSC_DEFAULT_PORT;
     for (int i = 0; i < g_hook.n_osc_targets; i++) {
+        const char *port = g_hook.osc_ports[i] ? g_hook.osc_ports[i] : default_port;
         g_hook.osc_addrs[i] = lo_address_new(g_hook.osc_hosts[i], port);
         fprintf(stderr, "[hook] OSC target %d: %s:%s\n", i, g_hook.osc_hosts[i], port);
     }
@@ -587,8 +589,8 @@ static inline void hook_check_clock(void) {
     double elapsed = (now.tv_sec - g_hook.start_time.tv_sec)
         + (now.tv_nsec - g_hook.start_time.tv_nsec) / 1e9;
     double progress = (double)g_hook.op_count / (double)g_hook.op_total * 100.0;
-    OSC_SEND( "/bert/clock", "hff",
-            (int64_t)g_hook.op_count, (float)elapsed, (float)progress);
+    OSC_SEND( "/bert/clock", "hdd",
+            (int64_t)g_hook.op_count, elapsed, progress);
     g_hook.next_clock += CLOCK_INTERVAL;
 }
 
@@ -1854,6 +1856,8 @@ int main(int argc, char* argv[]) {
     long long whisper_min_interval_ms = 0LL;
     const char *osc_port = OSC_DEFAULT_PORT;
     const char *osc_hosts_cli[MAX_OSC_TARGETS];
+    const char *osc_ports_cli[MAX_OSC_TARGETS];
+    memset(osc_ports_cli, 0, sizeof(osc_ports_cli));
     int n_osc_hosts = 0;
     long long ckpt_interval_ms = 30LL * 60LL * 1000LL;  // 30 min default
     int zmq_port = ZMQ_DEFAULT_PORT;
@@ -1925,9 +1929,19 @@ int main(int argc, char* argv[]) {
                 exit(EXIT_FAILURE);
             }
         } else if (strcmp(argv[i], "--osc-host") == 0 && i + 1 < argc) {
-            if (n_osc_hosts < MAX_OSC_TARGETS)
-                osc_hosts_cli[n_osc_hosts++] = argv[++i];
-            else { fprintf(stderr, "Warning: too many --osc-host (max %d)\n", MAX_OSC_TARGETS); ++i; }
+            if (n_osc_hosts < MAX_OSC_TARGETS) {
+                char *arg = argv[++i];
+                char *colon = strrchr(arg, ':');
+                if (colon && colon > arg) {
+                    *colon = '\0';
+                    osc_hosts_cli[n_osc_hosts] = arg;
+                    osc_ports_cli[n_osc_hosts] = colon + 1;
+                } else {
+                    osc_hosts_cli[n_osc_hosts] = arg;
+                    osc_ports_cli[n_osc_hosts] = NULL;
+                }
+                n_osc_hosts++;
+            } else { fprintf(stderr, "Warning: too many --osc-host (max %d)\n", MAX_OSC_TARGETS); ++i; }
         } else if (strcmp(argv[i], "--osc-port") == 0 && i + 1 < argc) {
             osc_port = argv[++i];
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
@@ -2062,7 +2076,10 @@ int main(int argc, char* argv[]) {
 
         if (n_osc_hosts == 0) { osc_hosts_cli[0] = OSC_DEFAULT_HOST; n_osc_hosts = 1; }
         g_hook.n_osc_targets = n_osc_hosts;
-        for (int i = 0; i < n_osc_hosts; i++) g_hook.osc_hosts[i] = osc_hosts_cli[i];
+        for (int i = 0; i < n_osc_hosts; i++) {
+            g_hook.osc_hosts[i] = osc_hosts_cli[i];
+            g_hook.osc_ports[i] = osc_ports_cli[i];
+        }
         g_hook.osc_port = osc_port;
         g_hook.no_zmq = no_zmq;
         g_hook.rate_limit = rate_limit;
@@ -2222,7 +2239,10 @@ int main(int argc, char* argv[]) {
 #ifdef INSTALLATION_MODE
     if (n_osc_hosts == 0) { osc_hosts_cli[0] = OSC_DEFAULT_HOST; n_osc_hosts = 1; }
     g_hook.n_osc_targets = n_osc_hosts;
-    for (int i = 0; i < n_osc_hosts; i++) g_hook.osc_hosts[i] = osc_hosts_cli[i];
+    for (int i = 0; i < n_osc_hosts; i++) {
+        g_hook.osc_hosts[i] = osc_hosts_cli[i];
+        g_hook.osc_ports[i] = osc_ports_cli[i];
+    }
     g_hook.osc_port = osc_port;
     g_hook.no_zmq = no_zmq;
     g_hook.rate_limit = rate_limit;

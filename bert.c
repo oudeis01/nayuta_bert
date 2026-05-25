@@ -166,6 +166,10 @@ typedef struct {
 #define PROTOCOL_VERSION 2
 #define CLOCK_INTERVAL 1092  // emit clock ~every 1092 ops (= 1 per second at design pace)
 #define FLOW_INTERVAL  1092  // emit /bert/op_flow ~every 1092 ops (= 1 per second at design pace)
+// Sum of |r| values between word triggers. Higher = fewer triggers, lower = more.
+// At 1092 ops/sec with avg |r| ~0.5, threshold 200000 ≈ one trigger per ~6 min.
+// Tune by observing trigger rate; halve for 2x more frequent, double for 2x less.
+#define WORD_R_THRESHOLD 200000.0f
 
 // corpus.bin layout (little-endian, mmap-friendly). Written by tokenize_corpus.py.
 #define CORPUS_MAGIC    0x4E534252u  // "NSBR"
@@ -368,6 +372,13 @@ typedef struct {
     uint8_t   flow_op_type;
     int8_t    flow_layer;
     int16_t   flow_q_pos;
+
+    // /bert/word_trigger state — process-based voice triggers from op 0
+    // node_ids is borrowed; lifetime = current forward_from() call
+    const int32_t *word_node_ids;   // seq's lemma_id per position, NULL if unavailable
+    int            word_n_tokens;
+    float          word_r_accum;    // sum of |r| since last trigger
+    int            word_trigger_pos; // cycling index (mod n_tokens)
 } HookCtx;
 
 static HookCtx g_hook;
@@ -475,6 +486,10 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
     g_hook.flow_op_type  = 0;
     g_hook.flow_layer    = -1;
     g_hook.flow_q_pos    = -1;
+    g_hook.word_node_ids  = NULL;
+    g_hook.word_n_tokens  = 0;
+    g_hook.word_r_accum   = 0.0f;
+    g_hook.word_trigger_pos = 0;
     g_hook.n_tokens = n_tokens;
     g_hook.corpus_start_unix = 0;
     g_hook.ckpt_path = NULL;
@@ -510,6 +525,10 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     g_hook.flow_op_type  = 0;
     g_hook.flow_layer    = -1;
     g_hook.flow_q_pos    = -1;
+    g_hook.word_node_ids  = NULL;
+    g_hook.word_n_tokens  = 0;
+    g_hook.word_r_accum   = 0.0f;
+    g_hook.word_trigger_pos = 0;
     g_hook.n_tokens = 0;
     g_hook.corpus_start_unix = corpus_start_unix;
     g_hook.corpus_n_sources = corpus_n_sources;
@@ -532,6 +551,16 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
         fprintf(stderr, "[hook] ckpt: path=%s interval=%lld ms\n",
                 ckpt_path, ckpt_interval_ms);
     }
+}
+
+// Called once per sequence (before forward_from) to arm word triggers.
+// node_ids is the seq's wctx_node_ids array (borrowed pointer, valid for the
+// duration of the forward pass). Pass NULL on resume paths where it's unavailable.
+void hook_set_word_context(const int32_t *node_ids, int n_tokens) {
+    g_hook.word_node_ids  = node_ids;
+    g_hook.word_n_tokens  = n_tokens;
+    g_hook.word_r_accum   = 0.0f;
+    g_hook.word_trigger_pos = 0;
 }
 
 // Flush current OpMsg batch over ZeroMQ PUSH and enforce rate limit.
@@ -623,6 +652,24 @@ static inline void hook_check_flow(void) {
     g_hook.next_flow += FLOW_INTERVAL;
 }
 
+// Emit /bert/word_trigger when accumulated |r| crosses threshold — fires from
+// op 0, with timing proportional to computation intensity (irregular, not periodic).
+// Cycles through the current sequence's lemma_ids.
+static inline void hook_check_word(void) {
+    if (!g_hook.word_node_ids || g_hook.word_n_tokens <= 0) {
+        g_hook.word_r_accum = 0.0f;
+        return;
+    }
+    int pos = g_hook.word_trigger_pos % g_hook.word_n_tokens;
+    g_hook.word_trigger_pos++;
+    g_hook.word_r_accum = 0.0f;
+    int32_t lid = g_hook.word_node_ids[pos];
+    if (lid < 0) return;
+    OSC_SEND("/bert/word_trigger", "ii",
+             lid,
+             (int32_t)g_hook.flow_layer);
+}
+
 // Append one OpRec to the batch and flush when full. Increments op_count.
 // q_pos / k_pos may be POS_NA when not applicable.
 static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
@@ -642,16 +689,19 @@ static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
     rec->b = b;
     rec->r = r;
 
-    g_hook.flow_r_ema   = g_hook.flow_r_ema * 0.999f + fabsf(r) * 0.001f;
+    float abs_r = fabsf(r);
+    g_hook.flow_r_ema   = g_hook.flow_r_ema * 0.999f + abs_r * 0.001f;
     g_hook.flow_op_type = op_type;
     g_hook.flow_layer   = (layer  != LH_NA)  ? (int8_t)layer  : -1;
     g_hook.flow_q_pos   = (q_pos  != POS_NA) ? (int16_t)q_pos : -1;
+    g_hook.word_r_accum += abs_r;
 
     if (g_hook.batch_idx >= BATCH_SIZE) {
         hook_flush_batch();
     }
     hook_check_clock();
     hook_check_flow();
+    if (g_hook.word_r_accum >= WORD_R_THRESHOLD) hook_check_word();
 }
 
 // OSC event senders
@@ -2212,6 +2262,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 // sequence_start was emitted before the crash; do not refire.
+                hook_set_word_context(NULL, 0);  // node_ids not persisted in ckpt
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
                                    start_layer, start_q_pos,
                                    resume_x, resume_q, resume_k, resume_v,
@@ -2220,6 +2271,7 @@ int main(int argc, char* argv[]) {
             } else {
                 const int32_t *wctx_node_ids = wctx
                     ? whisper_get_node_ids(wctx, (int)i, (int)seq_len) : NULL;
+                hook_set_word_context(wctx_node_ids, (int)seq_len);
                 osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
                                    0, 0, NULL, NULL, NULL, NULL,

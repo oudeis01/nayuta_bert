@@ -165,6 +165,7 @@ typedef struct {
 #define BATCH_SIZE 128
 #define PROTOCOL_VERSION 2
 #define CLOCK_INTERVAL 1092  // emit clock ~every 1092 ops (= 1 per second at design pace)
+#define FLOW_INTERVAL  1092  // emit /bert/op_flow ~every 1092 ops (= 1 per second at design pace)
 
 // corpus.bin layout (little-endian, mmap-friendly). Written by tokenize_corpus.py.
 #define CORPUS_MAGIC    0x4E534252u  // "NSBR"
@@ -360,6 +361,13 @@ typedef struct {
     unsigned long long rate_limit;    // 0 = unlimited; target ops/sec (e.g. 1092)
     unsigned long long rate_start_ops; // op_count at init, for resume-safe pacing
     int no_zmq;                       // 1 = skip ZMQ entirely (OSC-only mode)
+
+    // /bert/op_flow state — feeds SC ambient audio (~1/sec at design pace)
+    unsigned long long next_flow;
+    float     flow_r_ema;
+    uint8_t   flow_op_type;
+    int8_t    flow_layer;
+    int16_t   flow_q_pos;
 } HookCtx;
 
 static HookCtx g_hook;
@@ -462,6 +470,11 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
                                        n_layers, n_heads);
     g_hook.op_count = 0;
     g_hook.next_clock = CLOCK_INTERVAL;
+    g_hook.next_flow  = FLOW_INTERVAL;
+    g_hook.flow_r_ema    = 0.0f;
+    g_hook.flow_op_type  = 0;
+    g_hook.flow_layer    = -1;
+    g_hook.flow_q_pos    = -1;
     g_hook.n_tokens = n_tokens;
     g_hook.corpus_start_unix = 0;
     g_hook.ckpt_path = NULL;
@@ -492,6 +505,11 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     g_hook.op_total = total;
     g_hook.op_count = resume_op_count;
     g_hook.next_clock = ((resume_op_count / CLOCK_INTERVAL) + 1) * CLOCK_INTERVAL;
+    g_hook.next_flow  = ((resume_op_count / FLOW_INTERVAL)  + 1) * FLOW_INTERVAL;
+    g_hook.flow_r_ema    = 0.0f;
+    g_hook.flow_op_type  = 0;
+    g_hook.flow_layer    = -1;
+    g_hook.flow_q_pos    = -1;
     g_hook.n_tokens = 0;
     g_hook.corpus_start_unix = corpus_start_unix;
     g_hook.corpus_n_sources = corpus_n_sources;
@@ -594,6 +612,17 @@ static inline void hook_check_clock(void) {
     g_hook.next_clock += CLOCK_INTERVAL;
 }
 
+// Emit /bert/op_flow every FLOW_INTERVAL ops — feeds SC ambient audio.
+static inline void hook_check_flow(void) {
+    if (g_hook.op_count < g_hook.next_flow) return;
+    OSC_SEND("/bert/op_flow", "iiif",
+             (int32_t)g_hook.flow_op_type,
+             (int32_t)g_hook.flow_layer,
+             (int32_t)g_hook.flow_q_pos,
+             g_hook.flow_r_ema);
+    g_hook.next_flow += FLOW_INTERVAL;
+}
+
 // Append one OpRec to the batch and flush when full. Increments op_count.
 // q_pos / k_pos may be POS_NA when not applicable.
 static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
@@ -612,10 +641,17 @@ static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
     rec->a = a;
     rec->b = b;
     rec->r = r;
+
+    g_hook.flow_r_ema   = g_hook.flow_r_ema * 0.999f + fabsf(r) * 0.001f;
+    g_hook.flow_op_type = op_type;
+    g_hook.flow_layer   = (layer  != LH_NA)  ? (int8_t)layer  : -1;
+    g_hook.flow_q_pos   = (q_pos  != POS_NA) ? (int16_t)q_pos : -1;
+
     if (g_hook.batch_idx >= BATCH_SIZE) {
         hook_flush_batch();
     }
     hook_check_clock();
+    hook_check_flow();
 }
 
 // OSC event senders

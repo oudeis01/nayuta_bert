@@ -166,10 +166,11 @@ typedef struct {
 #define PROTOCOL_VERSION 2
 #define CLOCK_INTERVAL 1092  // emit clock ~every 1092 ops (= 1 per second at design pace)
 #define FLOW_INTERVAL  1092  // emit /bert/op_flow ~every 1092 ops (= 1 per second at design pace)
-// Sum of |r| values between word triggers. Higher = fewer triggers, lower = more.
-// At 1092 ops/sec with avg |r| ~0.5, threshold 200000 ≈ one trigger per ~6 min.
-// Tune by observing trigger rate; halve for 2x more frequent, double for 2x less.
-#define WORD_R_THRESHOLD 200000.0f
+// Wall-clock interval between word-cloud triggers. Rate-limit independent.
+// Varies by computation phase: +WORD_PHASE_BONUS_MS during QKV, +half during FFN,
+// 0 during attention — so timing is process-driven, not fixed.
+#define WORD_MIN_INTERVAL_MS  15000  // base: 15 s between word clouds
+#define WORD_PHASE_BONUS_MS   10000  // +10 s during QKV, +5 s during FFN
 
 // corpus.bin layout (little-endian, mmap-friendly). Written by tokenize_corpus.py.
 #define CORPUS_MAGIC    0x4E534252u  // "NSBR"
@@ -373,12 +374,14 @@ typedef struct {
     int8_t    flow_layer;
     int16_t   flow_q_pos;
 
-    // /bert/word_trigger state — process-based voice triggers from op 0
-    // node_ids is borrowed; lifetime = current forward_from() call
-    const int32_t *word_node_ids;   // seq's lemma_id per position, NULL if unavailable
-    int            word_n_tokens;
-    float          word_r_accum;    // sum of |r| since last trigger
-    int            word_trigger_pos; // cycling index (mod n_tokens)
+    // /bert/word_trigger state — process-based voice triggers, wall-clock gated
+    // node_ids and wctx are borrowed; valid for current forward_from() call.
+    const int32_t   *word_node_ids;    // seq's lemma_id per position, NULL if unavailable
+    int              word_n_tokens;
+    const WhisperCtx *word_wctx;       // graph for neighbor lookup + osc_whisper
+    int32_t          word_next_lid;    // graph-walk: next suggested word; -1 = pos cycle
+    int              word_trigger_pos; // position cycle index (mod n_tokens)
+    long long        word_last_ms;     // monotonic ms of last trigger
 } HookCtx;
 
 static HookCtx g_hook;
@@ -488,8 +491,10 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
     g_hook.flow_q_pos    = -1;
     g_hook.word_node_ids  = NULL;
     g_hook.word_n_tokens  = 0;
-    g_hook.word_r_accum   = 0.0f;
+    g_hook.word_wctx      = NULL;
+    g_hook.word_next_lid  = -1;
     g_hook.word_trigger_pos = 0;
+    g_hook.word_last_ms   = 0;
     g_hook.n_tokens = n_tokens;
     g_hook.corpus_start_unix = 0;
     g_hook.ckpt_path = NULL;
@@ -527,8 +532,10 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     g_hook.flow_q_pos    = -1;
     g_hook.word_node_ids  = NULL;
     g_hook.word_n_tokens  = 0;
-    g_hook.word_r_accum   = 0.0f;
+    g_hook.word_wctx      = NULL;
+    g_hook.word_next_lid  = -1;
     g_hook.word_trigger_pos = 0;
+    g_hook.word_last_ms   = 0;
     g_hook.n_tokens = 0;
     g_hook.corpus_start_unix = corpus_start_unix;
     g_hook.corpus_n_sources = corpus_n_sources;
@@ -554,13 +561,16 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
 }
 
 // Called once per sequence (before forward_from) to arm word triggers.
-// node_ids is the seq's wctx_node_ids array (borrowed pointer, valid for the
-// duration of the forward pass). Pass NULL on resume paths where it's unavailable.
-void hook_set_word_context(const int32_t *node_ids, int n_tokens) {
-    g_hook.word_node_ids  = node_ids;
-    g_hook.word_n_tokens  = n_tokens;
-    g_hook.word_r_accum   = 0.0f;
+// node_ids and wctx are borrowed; valid for the duration of the forward pass.
+// Pass NULL for both on resume paths where node_ids is unavailable.
+void hook_set_word_context(const int32_t *node_ids, int n_tokens,
+                           const WhisperCtx *wctx) {
+    g_hook.word_node_ids    = node_ids;
+    g_hook.word_n_tokens    = n_tokens;
+    g_hook.word_wctx        = wctx;
+    g_hook.word_next_lid    = -1;
     g_hook.word_trigger_pos = 0;
+    // word_last_ms intentionally not reset: preserves interval across sequences
 }
 
 // Flush current OpMsg batch over ZeroMQ PUSH and enforce rate limit.
@@ -628,6 +638,9 @@ void hook_cleanup(void) {
         lo_send_message(g_hook.osc_addrs[_oi], path, msg); \
 } while(0)
 
+// Forward declaration: defined below, after forward decls for osc_whisper/whisper_get_node
+static void hook_check_word(long long now_ms);
+
 // Emit periodic clock event (~1 per second of ops)
 static inline void hook_check_clock(void) {
     if (g_hook.op_count < g_hook.next_clock) return;
@@ -638,6 +651,8 @@ static inline void hook_check_clock(void) {
     double progress = (double)g_hook.op_count / (double)g_hook.op_total * 100.0;
     OSC_SEND( "/bert/clock", "hdd",
             (int64_t)g_hook.op_count, elapsed, progress);
+    long long now_ms = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    hook_check_word(now_ms);
     g_hook.next_clock += CLOCK_INTERVAL;
 }
 
@@ -652,22 +667,67 @@ static inline void hook_check_flow(void) {
     g_hook.next_flow += FLOW_INTERVAL;
 }
 
-// Emit /bert/word_trigger when accumulated |r| crosses threshold — fires from
-// op 0, with timing proportional to computation intensity (irregular, not periodic).
-// Cycles through the current sequence's lemma_ids.
-static inline void hook_check_word(void) {
-    if (!g_hook.word_node_ids || g_hook.word_n_tokens <= 0) {
-        g_hook.word_r_accum = 0.0f;
-        return;
+// Forward declarations needed by hook_check_word (defined later in this file)
+static void osc_whisper(int32_t node_id, const GraphNode *gn, const WhisperCtx *wctx);
+static const GraphNode *whisper_get_node(const WhisperCtx *ctx, int node_id);
+
+// Process-based word cloud trigger. Called from hook_check_clock() with real-time now_ms.
+// Wall-clock gated so trigger rate is independent of --rate-limit.
+// Interval varies by computation phase (QKV slower, attention fastest).
+// Walks the whisper graph after each trigger for variety across the full lexicon.
+static void hook_check_word(long long now_ms) {
+    // Phase-dependent interval: QKV heavy → longer gap, attention → shorter
+    long long interval_ms = WORD_MIN_INTERVAL_MS;
+    int8_t op = g_hook.flow_op_type;
+    if (op >= 8 && op <= 9)           // QKV projection
+        interval_ms += WORD_PHASE_BONUS_MS;
+    else if (op >= 19 && op <= 24)    // FFN
+        interval_ms += WORD_PHASE_BONUS_MS / 2;
+    // attention (10-15) / LN (2-7) / embed (0-1) / proj (16-18): no bonus
+
+    if (now_ms - g_hook.word_last_ms < interval_ms) return;
+
+    if (!g_hook.word_wctx) { g_hook.word_last_ms = now_ms; return; }
+
+    int32_t lid = -1;
+    const GraphNode *gn = NULL;
+
+    // Graph-walk mode: use neighbor suggested by previous trigger
+    if (g_hook.word_next_lid >= 0) {
+        gn = whisper_get_node(g_hook.word_wctx, (int)g_hook.word_next_lid);
+        if (gn && gn->n_neighbors > 0) lid = g_hook.word_next_lid;
+        g_hook.word_next_lid = -1;
     }
-    int pos = g_hook.word_trigger_pos % g_hook.word_n_tokens;
-    g_hook.word_trigger_pos++;
-    g_hook.word_r_accum = 0.0f;
-    int32_t lid = g_hook.word_node_ids[pos];
-    if (lid < 0) return;
-    OSC_SEND("/bert/word_trigger", "ii",
-             lid,
-             (int32_t)g_hook.flow_layer);
+
+    // Fallback: cycle through valid positions in the current sequence
+    if (lid < 0 && g_hook.word_node_ids && g_hook.word_n_tokens > 0) {
+        for (int i = 0; i < g_hook.word_n_tokens; i++) {
+            int pos = (g_hook.word_trigger_pos + i) % g_hook.word_n_tokens;
+            int32_t c = g_hook.word_node_ids[pos];
+            if (c >= 0) {
+                const GraphNode *cg = whisper_get_node(g_hook.word_wctx, (int)c);
+                if (cg && cg->n_neighbors > 0) {
+                    lid = c; gn = cg;
+                    g_hook.word_trigger_pos = pos + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (lid < 0) { g_hook.word_last_ms = now_ms; return; }
+
+    // Trigger: reuse whisper message format — SC bertWhisper plays word + cloud
+    osc_whisper(lid, gn, g_hook.word_wctx);
+    g_hook.word_last_ms = now_ms;
+
+    // Pre-select next word: a neighbor of the word we just played, cycling by trigger_pos
+    const GraphNeighbor *nbrs = (const GraphNeighbor *)
+        ((const char *)g_hook.word_wctx->base + gn->neighbor_off);
+    int n_nbrs = (int)gn->n_neighbors;
+    if (n_nbrs > WHISPER_MAX_NBR) n_nbrs = WHISPER_MAX_NBR;
+    if (n_nbrs > 0)
+        g_hook.word_next_lid = (int32_t)nbrs[g_hook.word_trigger_pos % n_nbrs].node_id;
 }
 
 // Append one OpRec to the batch and flush when full. Increments op_count.
@@ -694,14 +754,12 @@ static inline void hook_emit(uint8_t op_type, uint8_t layer, uint8_t head,
     g_hook.flow_op_type = op_type;
     g_hook.flow_layer   = (layer  != LH_NA)  ? (int8_t)layer  : -1;
     g_hook.flow_q_pos   = (q_pos  != POS_NA) ? (int16_t)q_pos : -1;
-    g_hook.word_r_accum += abs_r;
 
     if (g_hook.batch_idx >= BATCH_SIZE) {
         hook_flush_batch();
     }
     hook_check_clock();
     hook_check_flow();
-    if (g_hook.word_r_accum >= WORD_R_THRESHOLD) hook_check_word();
 }
 
 // OSC event senders
@@ -2262,7 +2320,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 // sequence_start was emitted before the crash; do not refire.
-                hook_set_word_context(NULL, 0);  // node_ids not persisted in ckpt
+                hook_set_word_context(NULL, 0, wctx);  // node_ids not persisted in ckpt
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
                                    start_layer, start_q_pos,
                                    resume_x, resume_q, resume_k, resume_v,
@@ -2271,7 +2329,7 @@ int main(int argc, char* argv[]) {
             } else {
                 const int32_t *wctx_node_ids = wctx
                     ? whisper_get_node_ids(wctx, (int)i, (int)seq_len) : NULL;
-                hook_set_word_context(wctx_node_ids, (int)seq_len);
+                hook_set_word_context(wctx_node_ids, (int)seq_len, wctx);
                 osc_sequence_start((int)i, (int)seq_tbl[i].source_id, (int)seq_len);
                 (void)forward_from(&model, tokens, (int)seq_len, (int)i,
                                    0, 0, NULL, NULL, NULL, NULL,

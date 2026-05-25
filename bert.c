@@ -169,8 +169,11 @@ typedef struct {
 // Wall-clock interval between word-cloud triggers. Rate-limit independent.
 // Varies by computation phase: +WORD_PHASE_BONUS_MS during QKV, +half during FFN,
 // 0 during attention — so timing is process-driven, not fixed.
-#define WORD_MIN_INTERVAL_MS  15000  // base: 15 s between word clouds
-#define WORD_PHASE_BONUS_MS   10000  // +10 s during QKV, +5 s during FFN
+// Per-trigger jitter of 0-480ms from (trigger_pos % 7)*80 adds irregularity.
+// Target: ~2s average per speaker across 6 channels (11 sounds/cloud ÷ 6ch ≈ 2s/ch).
+#define WORD_MIN_INTERVAL_MS  2000   // base: 2 s between word clouds
+#define WORD_PHASE_BONUS_MS   1000   // +1 s during QKV, +500 ms during FFN
+#define WORD_WALK_RESET       20     // re-inject sequence position every N graph steps
 
 // corpus.bin layout (little-endian, mmap-friendly). Written by tokenize_corpus.py.
 #define CORPUS_MAGIC    0x4E534252u  // "NSBR"
@@ -381,6 +384,7 @@ typedef struct {
     const WhisperCtx *word_wctx;       // graph for neighbor lookup + osc_whisper
     int32_t          word_next_lid;    // graph-walk: next suggested word; -1 = pos cycle
     int              word_trigger_pos; // position cycle index (mod n_tokens)
+    int              word_walk_depth;  // graph steps since last sequence-position reset
     long long        word_last_ms;     // monotonic ms of last trigger
 } HookCtx;
 
@@ -494,6 +498,7 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
     g_hook.word_wctx      = NULL;
     g_hook.word_next_lid  = -1;
     g_hook.word_trigger_pos = 0;
+    g_hook.word_walk_depth  = 0;
     g_hook.word_last_ms   = 0;
     g_hook.n_tokens = n_tokens;
     g_hook.corpus_start_unix = 0;
@@ -535,6 +540,7 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     g_hook.word_wctx      = NULL;
     g_hook.word_next_lid  = -1;
     g_hook.word_trigger_pos = 0;
+    g_hook.word_walk_depth  = 0;
     g_hook.word_last_ms   = 0;
     g_hook.n_tokens = 0;
     g_hook.corpus_start_unix = corpus_start_unix;
@@ -570,7 +576,8 @@ void hook_set_word_context(const int32_t *node_ids, int n_tokens,
     g_hook.word_wctx        = wctx;
     g_hook.word_next_lid    = -1;
     g_hook.word_trigger_pos = 0;
-    // word_last_ms intentionally not reset: preserves interval across sequences
+    g_hook.word_walk_depth  = 0;
+    // word_last_ms intentionally not reset — preserves inter-cloud interval across seqs
 }
 
 // Flush current OpMsg batch over ZeroMQ PUSH and enforce rate limit.
@@ -673,33 +680,37 @@ static const GraphNode *whisper_get_node(const WhisperCtx *ctx, int node_id);
 
 // Process-based word cloud trigger. Called from hook_check_clock() with real-time now_ms.
 // Wall-clock gated so trigger rate is independent of --rate-limit.
-// Interval varies by computation phase (QKV slower, attention fastest).
-// Walks the whisper graph after each trigger for variety across the full lexicon.
+// Interval varies by computation phase + per-trigger jitter (process-derived, not random).
+// Periodically resets graph walk to a fresh sequence position for lexical diversity.
 static void hook_check_word(long long now_ms) {
-    // Phase-dependent interval: QKV heavy → longer gap, attention → shorter
-    long long interval_ms = WORD_MIN_INTERVAL_MS;
+    // Phase-dependent interval + deterministic jitter from trigger_pos
+    long long jitter_ms  = (long long)(g_hook.word_trigger_pos % 7) * 80LL;
+    long long interval_ms = WORD_MIN_INTERVAL_MS + jitter_ms;
     int8_t op = g_hook.flow_op_type;
-    if (op >= 8 && op <= 9)           // QKV projection
+    if (op >= 8 && op <= 9)           // QKV projection: heavier computation
         interval_ms += WORD_PHASE_BONUS_MS;
-    else if (op >= 19 && op <= 24)    // FFN
+    else if (op >= 19 && op <= 24)    // FFN: moderate
         interval_ms += WORD_PHASE_BONUS_MS / 2;
-    // attention (10-15) / LN (2-7) / embed (0-1) / proj (16-18): no bonus
 
     if (now_ms - g_hook.word_last_ms < interval_ms) return;
 
     if (!g_hook.word_wctx) { g_hook.word_last_ms = now_ms; return; }
 
+    // Periodically reset walk to explore new areas of the lexicon
+    if (g_hook.word_walk_depth >= WORD_WALK_RESET)
+        g_hook.word_next_lid = -1;  // force back to sequence-position mode
+
     int32_t lid = -1;
     const GraphNode *gn = NULL;
 
-    // Graph-walk mode: use neighbor suggested by previous trigger
+    // Graph-walk mode: use neighbor pre-selected from the previous trigger
     if (g_hook.word_next_lid >= 0) {
         gn = whisper_get_node(g_hook.word_wctx, (int)g_hook.word_next_lid);
-        if (gn && gn->n_neighbors > 0) lid = g_hook.word_next_lid;
+        if (gn && gn->n_neighbors > 0) { lid = g_hook.word_next_lid; }
         g_hook.word_next_lid = -1;
     }
 
-    // Fallback: cycle through valid positions in the current sequence
+    // Fallback / reset: cycle through valid sequence positions
     if (lid < 0 && g_hook.word_node_ids && g_hook.word_n_tokens > 0) {
         for (int i = 0; i < g_hook.word_n_tokens; i++) {
             int pos = (g_hook.word_trigger_pos + i) % g_hook.word_n_tokens;
@@ -713,21 +724,27 @@ static void hook_check_word(long long now_ms) {
                 }
             }
         }
+        g_hook.word_walk_depth = 0;  // fresh start from sequence position
     }
 
     if (lid < 0) { g_hook.word_last_ms = now_ms; return; }
 
-    // Trigger: reuse whisper message format — SC bertWhisper plays word + cloud
+    // Trigger: reuse whisper path — SC bertWhisper handler plays word + neighbor cloud
     osc_whisper(lid, gn, g_hook.word_wctx);
     g_hook.word_last_ms = now_ms;
+    g_hook.word_walk_depth++;
 
-    // Pre-select next word: a neighbor of the word we just played, cycling by trigger_pos
+    // Pre-select next word: walk to neighbor using prime-step index for full coverage.
+    // Mix in flow_layer so path varies by computation context, not just trigger count.
     const GraphNeighbor *nbrs = (const GraphNeighbor *)
         ((const char *)g_hook.word_wctx->base + gn->neighbor_off);
     int n_nbrs = (int)gn->n_neighbors;
     if (n_nbrs > WHISPER_MAX_NBR) n_nbrs = WHISPER_MAX_NBR;
-    if (n_nbrs > 0)
-        g_hook.word_next_lid = (int32_t)nbrs[g_hook.word_trigger_pos % n_nbrs].node_id;
+    if (n_nbrs > 0) {
+        int layer_off = (g_hook.flow_layer >= 0) ? (int)g_hook.flow_layer : 0;
+        int nbr_idx = (g_hook.word_trigger_pos * 13 + layer_off) % n_nbrs;
+        g_hook.word_next_lid = (int32_t)nbrs[nbr_idx].node_id;
+    }
 }
 
 // Append one OpRec to the batch and flush when full. Increments op_count.

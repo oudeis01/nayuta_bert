@@ -328,6 +328,42 @@ typedef struct __attribute__((packed)) {
     OpRec    records[BATCH_SIZE];
 } OpMsg;                    // header 16 B + 128*24 = 3088 bytes max
 
+// ---------------------------------------------------------------------------
+// Residual-stream PCA records (opt-in, --residual-basis). At each residual
+// readout (post-attention LN, post-FFN LN) the 768-d residual is projected onto
+// a FIXED PCA basis -> 3 coords, so the wire payload stays tiny. Carried over
+// the SAME ZMQ socket as OpMsg; the 16-byte header is identical and `reserved`
+// is the msg_type discriminator (0 = OpMsg, 1 = ResidualMsg) so a consumer
+// branches on it without any new framing. Emission is gated on a loaded basis,
+// so without --residual-basis the install behaves exactly as before.
+#define RESIDUAL_MSG_TYPE 1u
+#define RESIDUAL_BATCH 128
+typedef struct __attribute__((packed)) {
+    uint8_t  layer;
+    uint8_t  strand;   // 0 = post-attn, 1 = post-ffn
+    uint16_t q_pos;
+    float    c0, c1, c2;
+} ResidualRec;          // 16 bytes
+typedef struct __attribute__((packed)) {
+    uint64_t base_op_count; // op_count when this batch began (timeline only)
+    uint16_t count;
+    uint16_t version;
+    uint32_t reserved;      // = RESIDUAL_MSG_TYPE
+    ResidualRec records[RESIDUAL_BATCH];
+} ResidualMsg;          // 16-byte header (matches OpMsg) + 128*16
+
+// Fixed PCA basis (residual_basis.bin, written by the pilot tool). Per layer:
+// mean[dim] + n_pcs principal components, SHARED across both strands.
+typedef struct {
+    int   loaded;
+    int   n_layers, dim, n_pcs;
+    float *mu;   // [n_layers * dim]
+    float *pc;   // [n_layers * n_pcs * dim]
+} ResidualBasis;
+static ResidualBasis g_rbasis = {0};
+static const char *g_residual_basis_path = NULL;
+static int load_residual_basis(const char* path);
+
 #define MAX_OSC_TARGETS 8
 
 typedef struct {
@@ -346,6 +382,8 @@ typedef struct {
     const char *osc_port;           // OSC UDP port string (default "57120")
     OpMsg msg;
     int batch_idx;
+    ResidualMsg rmsg;               // residual-stream PCA batch (opt-in)
+    int r_batch_idx;
 
     // Checkpoint / shutdown control
     const char *ckpt_path;            // NULL => ckpt disabled
@@ -440,6 +478,12 @@ static void hook_init_common(int zmq_port) {
     g_hook.batch_idx = 0;
     memset(&g_hook.msg, 0, sizeof(OpMsg));
     g_hook.msg.version = PROTOCOL_VERSION;
+
+    g_hook.r_batch_idx = 0;
+    memset(&g_hook.rmsg, 0, sizeof(ResidualMsg));
+    g_hook.rmsg.version = PROTOCOL_VERSION;
+    g_hook.rmsg.reserved = RESIDUAL_MSG_TYPE;
+    if (g_residual_basis_path) load_residual_basis(g_residual_basis_path);
 
     if (!g_hook.no_zmq) {
         g_hook.zmq_ctx = zmq_ctx_new();
@@ -618,8 +662,95 @@ static void hook_flush_batch(void) {
     }
 }
 
+// ---- Residual-stream PCA projection (opt-in via --residual-basis) ----
+static int load_residual_basis(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "[residual] cannot open basis %s: %s\n",
+                path, strerror(errno));
+        return 0;
+    }
+    uint32_t hdr[6];
+    if (fread(hdr, sizeof(uint32_t), 6, f) != 6 || hdr[0] != 0x53414252u) {
+        fprintf(stderr, "[residual] bad basis header in %s\n", path);
+        fclose(f);
+        return 0;
+    }
+    int nl = (int)hdr[2], dim = (int)hdr[3], npc = (int)hdr[4];
+    size_t mu_n = (size_t)nl * dim;
+    size_t pc_n = (size_t)nl * npc * dim;
+    g_rbasis.mu = (float*)malloc(mu_n * sizeof(float));
+    g_rbasis.pc = (float*)malloc(pc_n * sizeof(float));
+    if (!g_rbasis.mu || !g_rbasis.pc) {
+        fprintf(stderr, "[residual] out of memory loading basis\n");
+        free(g_rbasis.mu); free(g_rbasis.pc);
+        g_rbasis.mu = g_rbasis.pc = NULL;
+        fclose(f);
+        return 0;
+    }
+    int ok = 1;
+    for (int l = 0; l < nl && ok; l++) {
+        if (fread(g_rbasis.mu + (size_t)l * dim,
+                  sizeof(float), dim, f) != (size_t)dim) ok = 0;
+        if (ok && fread(g_rbasis.pc + (size_t)l * npc * dim,
+                  sizeof(float), (size_t)npc * dim, f) != (size_t)npc * dim) ok = 0;
+    }
+    fclose(f);
+    if (!ok) {
+        fprintf(stderr, "[residual] short read in %s\n", path);
+        free(g_rbasis.mu); free(g_rbasis.pc);
+        g_rbasis.mu = g_rbasis.pc = NULL;
+        return 0;
+    }
+    g_rbasis.n_layers = nl;
+    g_rbasis.dim = dim;
+    g_rbasis.n_pcs = npc;
+    g_rbasis.loaded = 1;
+    fprintf(stderr, "[residual] basis loaded: %d layers, dim=%d, %d PCs "
+            "(msg_type=%u)\n", nl, dim, npc, RESIDUAL_MSG_TYPE);
+    return 1;
+}
+
+// Flush the residual batch as one ResidualMsg over the shared ZMQ socket.
+static void hook_flush_residual(void) {
+    if (g_hook.r_batch_idx == 0) return;
+    g_hook.rmsg.base_op_count = g_hook.op_count;
+    g_hook.rmsg.count = (uint16_t)g_hook.r_batch_idx;
+    g_hook.rmsg.version = PROTOCOL_VERSION;
+    g_hook.rmsg.reserved = RESIDUAL_MSG_TYPE;
+    size_t bytes = 16 + (size_t)g_hook.r_batch_idx * sizeof(ResidualRec);
+    if (!g_hook.no_zmq)
+        zmq_send(g_hook.zmq_push, &g_hook.rmsg, bytes, ZMQ_DONTWAIT);
+    g_hook.r_batch_idx = 0;
+}
+
+// Project one residual vector (post-attn or post-ffn at a token position) onto
+// the layer's PCA basis and queue 3 coords. No-op until a basis is loaded.
+static inline void hook_emit_residual(uint8_t layer, uint8_t strand,
+                                      uint16_t q_pos, const float* x) {
+    if (!g_rbasis.loaded || layer >= g_rbasis.n_layers) return;
+    int dim = g_rbasis.dim, npc = g_rbasis.n_pcs;
+    const float* mu = g_rbasis.mu + (size_t)layer * dim;
+    const float* pc = g_rbasis.pc + (size_t)layer * npc * dim;
+    float c[3] = {0.0f, 0.0f, 0.0f};
+    int kn = npc < 3 ? npc : 3;
+    for (int k = 0; k < kn; k++) {
+        const float* pk = pc + (size_t)k * dim;
+        float acc = 0.0f;
+        for (int i = 0; i < dim; i++) acc += (x[i] - mu[i]) * pk[i];
+        c[k] = acc;
+    }
+    ResidualRec* r = &g_hook.rmsg.records[g_hook.r_batch_idx++];
+    r->layer = layer;
+    r->strand = strand;
+    r->q_pos = q_pos;
+    r->c0 = c[0]; r->c1 = c[1]; r->c2 = c[2];
+    if (g_hook.r_batch_idx >= RESIDUAL_BATCH) hook_flush_residual();
+}
+
 void hook_cleanup(void) {
     hook_flush_batch();
+    hook_flush_residual();
     if (!g_hook.early_shutdown && g_hook.op_count != g_hook.op_total) {
         fprintf(stderr,
                 "[hook] WARNING: op_count(%llu) != op_total(%llu); diff=%lld\n",
@@ -1903,6 +2034,8 @@ layer_loop:
                 layernorm_emit(x, proj, w->attn_ln_w + l * dim,
                                w->attn_ln_b + l * dim, dim,
                                (uint8_t)l, (uint16_t)q_pos);
+                // post-attention residual readout (strand 0)
+                hook_emit_residual((uint8_t)l, 0, (uint16_t)q_pos, x);
                 osc_outproj(l, q_pos);
 #else
                 matmul(proj, attn_out, w->wo + l * dim * dim, dim, dim);
@@ -1951,6 +2084,8 @@ layer_loop:
                 layernorm_emit(x, proj, w->ffn_ln_w + l * dim,
                                w->ffn_ln_b + l * dim, dim,
                                (uint8_t)l, (uint16_t)q_pos);
+                // post-FFN residual readout (strand 1) — layer-l output state
+                hook_emit_residual((uint8_t)l, 1, (uint16_t)q_pos, x);
                 osc_ffn(l, q_pos);
                 // Axis 2: this token has finished a full transformer layer.
                 osc_token_layer(l, q_pos);
@@ -1983,6 +2118,7 @@ layer_loop:
     // Drain any partial batch so the next sequence's records start a clean
     // OpMsg. /bert/sequence_end and /bert/done are fired by the caller.
     hook_flush_batch();
+    hook_flush_residual();
 #endif
 
     return s->x; // (n_tokens, dim) hidden states
@@ -2052,6 +2188,7 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  -z PORT: ZeroMQ PUSH port (default %d)\n",
                 ZMQ_DEFAULT_PORT);
         fprintf(stderr, "  --no-zmq: disable ZMQ entirely (OSC-only mode, e.g. for SC testing)\n");
+        fprintf(stderr, "  --residual-basis PATH: residual_basis.bin to project residual stream -> 3 PCA coords (opt-in; off if omitted)\n");
         fprintf(stderr, "  --rate-limit N: throttle to N ops/sec (0 = unlimited; installation uses 1092)\n");
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
         exit(EXIT_FAILURE);
@@ -2116,6 +2253,10 @@ int main(int argc, char* argv[]) {
             zmq_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--no-zmq") == 0) {
             no_zmq = 1;
+#ifdef INSTALLATION_MODE
+        } else if (strcmp(argv[i], "--residual-basis") == 0 && i + 1 < argc) {
+            g_residual_basis_path = argv[++i];
+#endif
         } else if (strcmp(argv[i], "--rate-limit") == 0 && i + 1 < argc) {
             long long rl = atoll(argv[++i]);
             if (rl < 0) { fprintf(stderr, "Error: --rate-limit must be >= 0\n"); exit(EXIT_FAILURE); }

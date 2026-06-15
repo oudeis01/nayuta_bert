@@ -424,6 +424,11 @@ typedef struct {
     int              word_trigger_pos; // position cycle index (mod n_tokens)
     int              word_walk_depth;  // graph steps since last sequence-position reset
     long long        word_last_ms;     // monotonic ms of last trigger
+
+    // Capture-stop (web full-dump): exit cleanly once a target (layer, q_pos)
+    // has fully completed. -1 = disabled (normal run, no early stop).
+    int capture_stop_layer;
+    int capture_stop_qpos;
 } HookCtx;
 
 static HookCtx g_hook;
@@ -550,6 +555,8 @@ void hook_init(int n_tokens, int dim, int hidden_dim, int n_layers, int n_heads,
     g_hook.ckpt_interval_ms = 0;
     g_hook.shutdown_requested = 0;
     g_hook.early_shutdown = 0;
+    g_hook.capture_stop_layer = -1;
+    g_hook.capture_stop_qpos = -1;
     hook_init_common(zmq_port);
 }
 
@@ -595,6 +602,8 @@ void hook_init_corpus(const uint32_t *seq_lens, int n_seqs,
     g_hook.ckpt_interval_ms = ckpt_interval_ms;
     g_hook.shutdown_requested = 0;
     g_hook.early_shutdown = 0;
+    g_hook.capture_stop_layer = -1;
+    g_hook.capture_stop_qpos = -1;
     hook_init_common(zmq_port);
     {
         struct timespec now;
@@ -2094,6 +2103,34 @@ layer_loop:
                 // a shutdown signal was received; on shutdown, exits.
                 hook_check_ckpt(seq_idx, l, q_pos, tokens, s,
                                 n_tokens, dim, p->n_layers);
+                // Capture-stop (web full-dump): once the target (layer, q_pos)
+                // has fully completed — all 25 op types emitted incl. attention
+                // — flush, emit a clean /bert/sequence_end + /bert/done, and
+                // exit. Self-terminating, so the tap dump ends at an exact
+                // (layer, q_pos) boundary with no post-hoc truncation.
+                if (g_hook.capture_stop_layer >= 0
+                        && (int)l == g_hook.capture_stop_layer
+                        && (int)q_pos == g_hook.capture_stop_qpos) {
+                    fprintf(stderr,
+                            "[capture] stop at layer=%d q_pos=%d op_count=%llu\n",
+                            (int)l, (int)q_pos, g_hook.op_count);
+                    // Put the final OpMsg batch + residual on the ZMQ wire
+                    // BEFORE announcing /bert/done over OSC, then pause briefly
+                    // so the SUB tap drains the tail before it sees /bert/done.
+                    // The tap exits its recv loop on /bert/done without draining
+                    // afterward, so this mirrors the normal end-of-seq ordering
+                    // (forward_from flushes at its tail, then the caller fires
+                    // osc_done) and avoids losing the final < BATCH_SIZE ops.
+                    hook_flush_batch();
+                    hook_flush_residual();
+                    struct timespec grace = {0, 300L * 1000000L};  // 300 ms
+                    nanosleep(&grace, NULL);
+                    osc_sequence_end(seq_idx);
+                    osc_done();
+                    g_hook.early_shutdown = 1;  // suppress op_count parity warning
+                    hook_cleanup();             // flush (no-op), close ZMQ
+                    exit(EXIT_SUCCESS);
+                }
 #else
                 matmul(hb, x, w->wup + l * hidden_dim * dim, dim, hidden_dim);
                 for (int i = 0; i < hidden_dim; i++) {
@@ -2167,6 +2204,8 @@ int main(int argc, char* argv[]) {
     int zmq_port = ZMQ_DEFAULT_PORT;
     int no_zmq = 0;
     unsigned long long rate_limit = 0;
+    int capture_stop_layer = -1;   // web full-dump: -1 = disabled
+    int capture_stop_qpos = -1;
 
     if (argc < 2) {
         fprintf(stderr,
@@ -2190,6 +2229,7 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  --no-zmq: disable ZMQ entirely (OSC-only mode, e.g. for SC testing)\n");
         fprintf(stderr, "  --residual-basis PATH: residual_basis.bin to project residual stream -> 3 PCA coords (opt-in; off if omitted)\n");
         fprintf(stderr, "  --rate-limit N: throttle to N ops/sec (0 = unlimited; installation uses 1092)\n");
+        fprintf(stderr, "  --capture-stop-layer L --capture-stop-qpos Q: web full-dump; exit cleanly after (layer L, q_pos Q) completes (requires --corpus)\n");
         fprintf(stderr, "  If neither tokens.txt nor --corpus given, reads token IDs from stdin\n");
         exit(EXIT_FAILURE);
     }
@@ -2261,6 +2301,10 @@ int main(int argc, char* argv[]) {
             long long rl = atoll(argv[++i]);
             if (rl < 0) { fprintf(stderr, "Error: --rate-limit must be >= 0\n"); exit(EXIT_FAILURE); }
             rate_limit = (unsigned long long)rl;
+        } else if (strcmp(argv[i], "--capture-stop-layer") == 0 && i + 1 < argc) {
+            capture_stop_layer = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--capture-stop-qpos") == 0 && i + 1 < argc) {
+            capture_stop_qpos = atoi(argv[++i]);
         } else if (argv[i][0] != '-') {
             tokens_path = argv[i];
         }
@@ -2290,6 +2334,14 @@ int main(int argc, char* argv[]) {
     }
     if (whisper_lookup_path && !whisper_map_path) {
         fprintf(stderr, "Error: --whisper-lookup requires --whisper-map and --whisper-graph.\n");
+        exit(EXIT_FAILURE);
+    }
+    if ((capture_stop_layer >= 0) != (capture_stop_qpos >= 0)) {
+        fprintf(stderr, "Error: --capture-stop-layer and --capture-stop-qpos must be used together.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (capture_stop_layer >= 0 && !corpus_path) {
+        fprintf(stderr, "Error: --capture-stop-layer/--capture-stop-qpos require --corpus.\n");
         exit(EXIT_FAILURE);
     }
 
@@ -2398,6 +2450,8 @@ int main(int argc, char* argv[]) {
                          resume_op_count, corpus_start_unix,
                          hdr->n_sources, hdr->n_seqs, hdr->total_tokens,
                          ckpt_path, ckpt_interval_ms);
+        g_hook.capture_stop_layer = capture_stop_layer;
+        g_hook.capture_stop_qpos  = capture_stop_qpos;
         free(seq_lens);
 
         // Whisper graph integration
@@ -2437,6 +2491,19 @@ int main(int argc, char* argv[]) {
 
         int max_tokens = p->seq_len;
         int *tokens = (int*)malloc(max_tokens * sizeof(int));
+
+        // Capture mode: bert's ZMQ_PUB starts emitting on the first op, but a
+        // freshly-connected SUB tap may not have finished subscribing yet
+        // (PUB/SUB "slow joiner"), silently dropping the opening frames. Pause
+        // after bind so the tap's subscription is live before op 0. Localhost
+        // subscription propagation is sub-second; 2s is ample margin. Only in
+        // capture mode (single tap, exact-losslessness required); the live
+        // installation tolerates the slow joiner via OSC-carried state.
+        if (g_hook.capture_stop_layer >= 0 && !g_hook.no_zmq) {
+            fprintf(stderr, "[capture] waiting 2s for SUB tap to subscribe before op 0\n");
+            struct timespec sub_grace = {2, 0};
+            nanosleep(&sub_grace, NULL);
+        }
 
         long t_start = time_in_ms();
         for (uint32_t i = (uint32_t)start_seq_idx; i < hdr->n_seqs; i++) {

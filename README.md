@@ -8,8 +8,18 @@ BLAS. The engine can run as a standalone dev binary, or in installation mode
 where it streams every operation as an event for downstream visualization and
 audio.
 
-This engine is the computation core of the installation work *Nayuta: The
-Transformer*, factored out here as a reusable, self-contained component.
+## Project context
+
+This engine is the computation core of [*Nayuta: The Transformer*](https://nayuta.choiharam.com/about),
+an art installation and computational study that runs a single BERT forward pass over roughly 62,400
+institutional art texts at about 1,000 operations per second, a pace that would take on the order of
+159,000 years to complete. Every floating-point operation is surfaced as a visual or auditory event,
+so the model's computation is rendered as transparent arithmetic rather than an opaque result.
+(*Nayuta* is a Buddhist term for an immense, almost uncountable number, echoing that runtime.)
+
+`bert.c` is factored out of that project as a reusable, self-contained component. The full
+installation mounts this repository as a submodule at `bert_inference/engine/` and lives at
+[github.com/oudeis01/nayuta](https://github.com/oudeis01/nayuta).
 
 ## Provenance
 
@@ -41,10 +51,20 @@ checkpoint plus a pre-tokenized corpus. The exporters and corpus builders are
 not part of this engine repo; they live alongside the installation that drives
 it.
 
-## Use as a submodule
+## Run
 
-In the parent installation this repo is mounted at `bert_inference/engine/` and
-built from there.
+Dev mode takes an exported weights file and a token source and runs one forward pass:
+
+```sh
+# token IDs from a file
+./build/bert bert_base.bin tokens.txt
+
+# or pipe token IDs on stdin
+echo "101 2057 2024 2204 102" | ./build/bert bert_base.bin
+```
+
+The operation-level hook fires at each weight-matrix computation as the pass runs. In installation
+mode (`bert_install`), the same stream is pushed over ZeroMQ and OSC instead.
 
 ## License
 

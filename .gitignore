@@ -1,0 +1,4 @@
+/build/
+*.o
+bert
+bert_install
